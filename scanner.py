@@ -79,7 +79,7 @@ def dexscreener_pair(token_address, pool_id):
     ]
 
     if not matching:
-        print(f"POOL MISMATCH: GeckoTerminal={pool_id} | DexScreener pairs={[p.get('pairAddress') for p in pairs[:3]]}")
+        print(f"POOL MISMATCH: mint={token_address} | pool={pool_id} | pairs={[(p.get('pairAddress'), (p.get('baseToken') or {}).get('address'), (p.get('quoteToken') or {}).get('address'), p.get('pairCreatedAt')) for p in pairs[:5]]}")
         return None
 
     return matching[0]
