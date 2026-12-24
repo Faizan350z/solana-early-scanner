@@ -90,7 +90,14 @@ def rugcheck_report(mint):
             "risks": report.get("risks") or [],
             "top_holders": report.get("topHolders") or [],
             "insider_networks": report.get("insiderNetworks") or [],
-            "creator_tokens": report.get("creatorTokens")
+            "creator_tokens": report.get("creatorTokens"),
+            "creator": report.get("creator"),
+            "creator_balance": report.get("creatorBalance"),
+            "total_holders": report.get("totalHolders"),
+            "total_lp_providers": report.get("totalLPProviders"),
+            "total_market_liquidity": report.get("totalMarketLiquidity"),
+            "markets": report.get("markets") or [],
+            "token_decimals": token.get("decimals")
         }
 
     except Exception as exc:
