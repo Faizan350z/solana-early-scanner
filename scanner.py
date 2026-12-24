@@ -62,14 +62,23 @@ def included_token_address(pool):
     token_id = data.get("id", "")
     return token_id.removeprefix("solana_")
 
-def dexscreener_pair(token_address):
+def dexscreener_pair(token_address, pool_id):
     data = get_json(f"{DEX}/token-pairs/v1/solana/{token_address}")
     if not isinstance(data, list) or not data:
         return None
+
     pairs = [p for p in data if p.get("chainId") == "solana"]
     if not pairs:
         return None
-    return max(pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0))
+
+    pool_address = pool_id.removeprefix("solana_")
+
+    matching = [
+        p for p in pairs
+        if p.get("pairAddress", "").lower() == pool_address.lower()
+    ]
+
+    return matching[0] if matching else None
 
 def fmt_usd(value):
     try:
@@ -106,6 +115,7 @@ def main():
     pools = payload.get("data", [])
     candidates = []
     for pool in pools:
+        pool_id = pool.get("id", "")
         attrs = pool.get("attributes") or {}
         mint = included_token_address(pool)
         created = attrs.get("pool_created_at")
@@ -120,7 +130,7 @@ def main():
             continue
 
         try:
-            pair = dexscreener_pair(mint)
+            pair = dexscreener_pair(mint, pool_id)
             time.sleep(0.25)  # be gentle with public APIs
         except Exception as exc:
             print(f"Pair lookup failed for {mint}: {exc}")
