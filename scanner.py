@@ -120,36 +120,139 @@ def format_rugcheck(mint):
 
     lines = ["🛡️ RUGCHECK SECURITY CHECK"]
 
+    def number(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
     score = check.get("score")
     if score is not None:
-        lines.append(f"Risk score: {score}/100 (higher = more risk)")
+        lines.append(f"RugCheck risk score: {score}/100")
 
-    if check.get("mint_authority_known"):
-        status = "ACTIVE ⚠️" if check.get("mint_authority") else "REVOKED"
+    mint_known = check.get("mint_authority_known")
+    freeze_known = check.get("freeze_authority_known")
+
+    mint_active = check.get("mint_authority") is not None
+    freeze_active = check.get("freeze_authority") is not None
+
+    if mint_known:
+        mint_status = "ACTIVE ⚠️" if mint_active else "REVOKED"
     else:
-        status = "UNKNOWN"
-    lines.append(f"Mint authority: {status}")
+        mint_status = "UNKNOWN"
+    lines.append(f"Mint authority: {mint_status}")
 
-    if check.get("freeze_authority_known"):
-        status = "ACTIVE ⚠️" if check.get("freeze_authority") else "REVOKED"
+    if freeze_known:
+        freeze_status = "ACTIVE ⚠️" if freeze_active else "REVOKED"
     else:
-        status = "UNKNOWN"
-    lines.append(f"Freeze authority: {status}")
+        freeze_status = "UNKNOWN"
+    lines.append(f"Freeze authority: {freeze_status}")
 
+    # Top 10 holder concentration
+    top10 = number(check.get("top10_holder_pct"))
+
+    if top10 is not None:
+        lines.append(f"Top 10 holder concentration: {top10:.2f}%")
+    else:
+        lines.append("Top 10 holder concentration: UNKNOWN")
+
+    # Insider detection
+    insider_count = number(check.get("graph_insiders_detected"))
+    networks = check.get("insider_networks") or []
+
+    if insider_count is not None:
+        insider_count = int(insider_count)
+        lines.append(f"Insider wallets detected: {insider_count}")
+    elif networks:
+        lines.append(f"Insider networks detected: {len(networks)}")
+        insider_count = len(networks)
+    else:
+        lines.append("Insider wallet data: UNKNOWN")
+
+    # LP lock percentage
+    lp_locked = number(check.get("lp_locked_pct"))
+
+    if lp_locked is None:
+        market_pcts = []
+
+        for market in check.get("markets") or []:
+            if not isinstance(market, dict):
+                continue
+
+            lp = market.get("lp") or {}
+            if isinstance(lp, dict):
+                pct = number(lp.get("lpLockedPct"))
+                if pct is not None:
+                    market_pcts.append(pct)
+
+        if market_pcts:
+            lp_locked = min(market_pcts)
+
+    if lp_locked is not None:
+        lines.append(f"LP locked: {lp_locked:.2f}%")
+    else:
+        lines.append("LP lock percentage: UNKNOWN")
+
+    # Reported RugCheck risks
     risks = check.get("risks") or []
+    has_danger = False
+    has_warning = False
+
     if risks:
         lines.append("Reported risks:")
-        for risk in risks[:3]:
+
+        for risk in risks[:5]:
             if isinstance(risk, dict):
                 name = risk.get("name") or "Unnamed risk"
-                level = risk.get("level") or "unknown"
+                level = str(risk.get("level") or "unknown").lower()
+
+                if level in ("danger", "critical", "high"):
+                    has_danger = True
+
+                if level in ("warn", "warning", "medium"):
+                    has_warning = True
+
                 lines.append(f"• {name} ({level})")
     else:
         lines.append("No risk flags returned by RugCheck.")
 
-    networks = check.get("insider_networks") or []
-    if networks:
-        lines.append(f"Insider networks detected: {len(networks)}")
+    # Conservative classification
+    high_risk = (
+        has_danger
+        or (mint_known and mint_active)
+        or (freeze_known and freeze_active)
+        or (insider_count is not None and insider_count > 0)
+        or (top10 is not None and top10 > 70)
+        or (lp_locked is not None and lp_locked < 50)
+    )
+
+    all_checks_available = (
+        mint_known
+        and freeze_known
+        and insider_count is not None
+        and top10 is not None
+        and lp_locked is not None
+    )
+
+    if high_risk:
+        classification = "HIGH RISK ⚠️"
+    elif (
+        all_checks_available
+        and not has_warning
+        and not risks
+        and not mint_active
+        and not freeze_active
+        and insider_count == 0
+        and top10 <= 50
+        and lp_locked >= 90
+    ):
+        classification = "LOWER REPORTED RISK"
+    else:
+        classification = "MEDIUM RISK / INCOMPLETE DATA"
+
+    lines.append("")
+    lines.append(f"🚦 CLASSIFICATION: {classification}")
+    lines.append("Based only on available RugCheck data. Not a safety guarantee.")
 
     return "\n".join(lines)
     
