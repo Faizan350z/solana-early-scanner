@@ -77,6 +77,23 @@ def fmt_usd(value):
     except Exception:
         return "unknown"
 
+def calculate_score(liq, buys, volume, ratio, age):
+    liquidity_score = min(25, (liq / 20000) * 25)
+    buys_score = min(25, (buys / 25) * 25)
+    volume_score = min(20, (volume / 1000) * 20)
+    ratio_score = min(20, (ratio / 2.5) * 20)
+    age_score = max(0, 10 * (1 - age / 600))
+
+    total = round(
+        liquidity_score
+        + buys_score
+        + volume_score
+        + ratio_score
+        + age_score
+    )
+
+    return total
+    
 def main():
     now = datetime.now(timezone.utc)
     sent = load_state()
@@ -117,6 +134,7 @@ def main():
         sells = int(txns.get("sells") or 0)
         volume = float((pair.get("volume") or {}).get("m5") or 0)
         ratio = buys / max(sells, 1)
+        score = calculate_score(liq, buys, volume, ratio, age)
 
         # Strict discovery screen. Passing this is NOT a safety clearance.
         if liq < MIN_LIQUIDITY_USD:
@@ -144,6 +162,7 @@ def main():
             "NOT a buy signal — manual checks required\n\n"
             f"Token: {name} ({symbol})\n"
             f"CA: {mint}\n"
+            f"⭐ EARLY TOKEN SCORE: {score}/100\n"
             f"🚀 OPEN IN FOMO:\n{fomo_url}\n\n"
             f"Age: {int(age)} seconds\n"
             f"Liquidity: {fmt_usd(liq)}\n"
