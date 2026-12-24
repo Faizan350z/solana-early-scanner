@@ -319,6 +319,20 @@ def calculate_score(liq, buys, volume, ratio, age):
     return total
     
 def main():
+    if os.environ.get("RUGCHECK_TEST_MODE") == "true":
+        test_mint = "6jXqxdoM6eprZDTq25DaqRftB5bL2XxmLa4ru3p2BAGS"
+
+        message = (
+            "🧪 RUGCHECK TEST ALERT\n"
+            "This is a test, not a buy signal.\n\n"
+            f"CA: {test_mint}\n\n"
+            f"{format_rugcheck(test_mint)}"
+        )
+
+        send_telegram(message)
+        print("RugCheck test completed.")
+        return
+
     now = datetime.now(timezone.utc)
     sent = load_state()
     try:
