@@ -69,6 +69,33 @@ def send_telegram(message):
 
             time.sleep(2 * (attempt + 1))
 
+def rugcheck_report(mint):
+    url = f"https://api.rugcheck.xyz/v1/tokens/{mint}/report"
+
+    try:
+        report = get_json(url)
+
+        if not isinstance(report, dict) or not report.get("token"):
+            return {"available": False}
+
+        token = report.get("token") or {}
+
+        return {
+            "available": True,
+            "score": report.get("score_normalised"),
+            "mint_authority": token.get("mintAuthority"),
+            "freeze_authority": token.get("freezeAuthority"),
+            "risks": report.get("risks") or [],
+            "top_holders": report.get("topHolders") or [],
+            "insider_networks": report.get("insiderNetworks") or [],
+            "creator_tokens": report.get("creatorTokens")
+        }
+
+    except Exception as exc:
+        print(f"RugCheck unavailable for {mint}: {exc}")
+        return {"available": False}
+
+
 def load_state():
     try:
         return set(json.loads(STATE.read_text()).get("sent", []))
