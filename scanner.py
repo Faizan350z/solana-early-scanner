@@ -124,11 +124,7 @@ def main():
         if buys < MIN_M5_BUYS or volume < MIN_M5_VOLUME_USD or ratio < BUY_SELL_RATIO:
             continue
 
-        pair_created = pair.get("pairCreatedAt")
-        if pair_created:
-            pair_age = (now.timestamp() - (float(pair_created) / 1000)) 
-            if pair_age < 0 or pair_age > MAX_AGE_SECONDS:
-                continue
+    
 
         key = f"{mint}:{pair.get('pairAddress', '')}"
         if key in sent:
