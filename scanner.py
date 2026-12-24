@@ -11,7 +11,7 @@ GT = "https://api.geckoterminal.com/api/v2"
 DEX = "https://api.dexscreener.com"
 STATE = Path("scanner_state.json")
 
-MAX_AGE_SECONDS = 300
+MAX_AGE_SECONDS = 120
 MIN_LIQUIDITY_USD = 10_000
 MIN_M5_BUYS = 10
 MIN_M5_VOLUME_USD = 500
