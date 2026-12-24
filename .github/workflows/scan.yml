@@ -2,61 +2,46 @@
 name: Solana early-launch scanner
 
 on:
-
   schedule:
-
     - cron: "*/5 * * * *"
 
   workflow_dispatch:
+    inputs:
+      rugcheck_test_mode:
+        description: "Send a RugCheck test alert to Telegram"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
-
   group: solana-early-scanner
-
   cancel-in-progress: false
 
 jobs:
-
   scan:
-
     runs-on: ubuntu-latest
-
     timeout-minutes: 3
 
     steps:
-
       - name: Check out scanner
-
         uses: actions/checkout@v4
 
       - name: Set up Python
-
         uses: actions/setup-python@v5
-
         with:
-
           python-version: "3.12"
 
       - name: Restore scanner history
-
         uses: actions/cache@v4
-
         with:
-
           path: scanner_state.json
-
           key: scanner-state-${{ github.run_id }}
-
           restore-keys: |
-
             scanner-state-
 
-      - name: Run scanner
-
-        env:
-
+      -  name: Run scanner
+         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-
-        run: python scanner.py
+          RUGCHECK_TEST_MODE: ${{ inputs.rugcheck_test_mode }}
+         run:  python scanner.py
