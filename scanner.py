@@ -230,13 +230,15 @@ def main():
             "Never connect your wallet to a scanner or share your seed phrase."
         )
 
-        candidates.append((liq, key, message))
+        candidates.append((score, liq, key, message))
 
-    candidates.sort(reverse=True, key=lambda x: x[0])
-    for _, key, message in candidates[:MAX_ALERTS_PER_RUN]:
+    candidates.sort(reverse=True, key=lambda x: (x[0], x[1]))
+    for _, _, key, message in candidates[:MAX_ALERTS_PER_RUN]:
         send_telegram(message)
         sent.add(key)
+        
     save_state(sent)
+    
     print(f"Scanned {len(pools)} newest pools; sent {min(len(candidates), MAX_ALERTS_PER_RUN)} watchlist alert(s).")
 
 if __name__ == "__main__":
