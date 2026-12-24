@@ -278,6 +278,8 @@ def main():
         solscan_url = f"https://solscan.io/token/{mint}"
         fomo_url = f"https://fomo.family/coin?address={mint}&chainId=1399811149&r=FaizanDxb&source=share_link"
 
+        rugcheck_text = format_rugcheck(mint)
+        
         message = (
             "🔎 SOLANA NEW-POOL WATCHLIST\n"
             "NOT a buy signal — manual checks required\n\n"
@@ -290,6 +292,7 @@ def main():
             f"5m buys/sells: {buys}/{sells} (ratio {ratio:.2f})\n"
             f"5m volume: {fmt_usd(volume)}\n"
             f"Price: ${price}\n\n"
+            f"{rugcheck_text}\n\n"
             "Before considering a trade, independently check:\n"
             "• RugCheck: mint/freeze authority, risks, holder concentration\n"
             "• LP liquidity lock/burn and creator allocation\n"
