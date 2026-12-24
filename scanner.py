@@ -103,6 +103,7 @@ def rugcheck_report(mint):
             "total_lp_providers": report.get("totalLPProviders"),
             "total_market_liquidity": report.get("totalMarketLiquidity"),
             "markets": report.get("markets") or [],
+            "lp_locked_pct": report.get("lpLockedPct"),
             "token_decimals": token.get("decimals")
         }
 
