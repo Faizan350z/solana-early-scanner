@@ -36,8 +36,6 @@ def send_telegram(message):
         return
 
     from urllib.parse import urlencode
-    import time
-    import urllib.error
 
     payload = urlencode({
         "chat_id": chat_id,
@@ -45,15 +43,15 @@ def send_telegram(message):
         "disable_web_page_preview": "true"
     }).encode()
 
-    req = Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=payload,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST"
-    )
-
     for attempt in range(3):
         try:
+            req = Request(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data=payload,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST"
+            )
+
             with urlopen(req, timeout=20) as response:
                 result = json.loads(response.read().decode("utf-8"))
 
