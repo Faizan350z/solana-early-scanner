@@ -143,55 +143,68 @@ def main():
 
     pools = payload.get("data", [])
     candidates = []
+    included_by_id = {
+        item.get("id"): item.get("attributes", {})
+        for item in payload.get("included", [])
+    }
+
     for pool in pools:
         pool_id = pool.get("id", "")
         attrs = pool.get("attributes") or {}
         mint = included_token_address(pool)
+
         created = attrs.get("pool_created_at")
         if not mint or not created:
             continue
+
         try:
             created_dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
             age = (now - created_dt).total_seconds()
         except Exception:
             continue
+
         if age < 0 or age > MAX_AGE_SECONDS:
             continue
 
-        try:
-            pair = dexscreener_pair(mint, pool_id)
-            time.sleep(0.25)  # be gentle with public APIs
-        except Exception as exc:
-            print(f"Pair lookup failed for {mint}: {exc}")
-            continue
-        if not pair:
-            continue
+        liq = float(attrs.get("reserve_in_usd") or 0)
 
-        liq = float((pair.get("liquidity") or {}).get("usd") or 0)
-        txns = (pair.get("txns") or {}).get("m5") or {}
+        txns = (attrs.get("transactions") or {}).get("m5") or {}
         buys = int(txns.get("buys") or 0)
         sells = int(txns.get("sells") or 0)
-        volume = float((pair.get("volume") or {}).get("m5") or 0)
+
+        volume = float(
+            (attrs.get("volume_usd") or {}).get("m5") or 0
+        )
+
         ratio = buys / max(sells, 1)
         score = calculate_score(liq, buys, volume, ratio, age)
 
-        # Strict discovery screen. Passing this is NOT a safety clearance.
         if liq < MIN_LIQUIDITY_USD:
             continue
+
         if buys < MIN_M5_BUYS or volume < MIN_M5_VOLUME_USD or ratio < BUY_SELL_RATIO:
             continue
 
-    
-
-        key = f"{mint}:{pair.get('pairAddress', '')}"
+        key = f"{mint}:{pool_id}"
         if key in sent:
             continue
 
-        base = pair.get("baseToken") or {}
-        name = base.get("name") or attrs.get("name") or "Unknown"
+        base_id = (
+            (pool.get("relationships") or {})
+            .get("base_token", {})
+            .get("data", {})
+            .get("id")
+        )
+
+        base = included_by_id.get(base_id, {})
+
+        name = base.get("name") or "Unknown"
         symbol = base.get("symbol") or "?"
-        price = pair.get("priceUsd") or "unknown"
-        dex_url = pair.get("url") or f"https://dexscreener.com/solana/{pair.get('pairAddress','')}"
+        price = attrs.get("base_token_price_usd") or "unknown"
+
+        pool_address = attrs.get("address") or pool_id.removeprefix("solana_")
+        dex_url = f"https://www.geckoterminal.com/solana/pools/{pool_address}"
+
         rug_url = f"https://rugcheck.xyz/tokens/{mint}"
         solscan_url = f"https://solscan.io/token/{mint}"
         fomo_url = f"https://fomo.family/coin?address={mint}&chainId=1399811149&r=FaizanDxb&source=share_link"
@@ -213,11 +226,12 @@ def main():
             "• LP liquidity lock/burn and creator allocation\n"
             "• Top holders and linked/funded wallets\n"
             "• Whether volume/buyers look organic\n\n"
-            f"DexScreener: {dex_url}\n"
+            f"GeckoTerminal: {dex_url}\n"
             f"RugCheck: {rug_url}\n"
             f"Solscan: {solscan_url}\n\n"
             "Never connect your wallet to a scanner or share your seed phrase."
         )
+
         candidates.append((liq, key, message))
 
     candidates.sort(reverse=True, key=lambda x: x[0])
