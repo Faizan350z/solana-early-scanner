@@ -12,10 +12,10 @@ DEX = "https://api.dexscreener.com"
 STATE = Path("scanner_state.json")
 
 MAX_AGE_SECONDS = 600
-MIN_LIQUIDITY_USD = 10_000
-MIN_M5_BUYS = 8
-MIN_M5_VOLUME_USD = 500
-BUY_SELL_RATIO = 1.5
+MIN_LIQUIDITY_USD = 3_000
+MIN_M5_BUYS = 2
+MIN_M5_VOLUME_USD = 100
+BUY_SELL_RATIO = 1.0
 MAX_ALERTS_PER_RUN = 5
 
 def get_json(url):
