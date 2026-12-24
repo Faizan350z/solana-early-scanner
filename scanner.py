@@ -29,22 +29,47 @@ def get_json(url):
 def send_telegram(message):
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
     if not token or not chat_id:
         print("Telegram secrets are not configured; printing alerts only.")
         print(message)
         return
+
     from urllib.parse import urlencode
-    payload = urlencode({"chat_id": chat_id, "text": message, "disable_web_page_preview": "true"}).encode()
+    import time
+    import urllib.error
+
+    payload = urlencode({
+        "chat_id": chat_id,
+        "text": message,
+        "disable_web_page_preview": "true"
+    }).encode()
+
     req = Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data=payload,
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         method="POST"
     )
-    with urlopen(req, timeout=15) as response:
-        result = json.loads(response.read().decode("utf-8"))
-        if not result.get("ok"):
-            raise RuntimeError("Telegram rejected the alert. Check the bot token and chat ID.")
+
+    for attempt in range(3):
+        try:
+            with urlopen(req, timeout=20) as response:
+                result = json.loads(response.read().decode("utf-8"))
+
+                if not result.get("ok"):
+                    raise RuntimeError("Telegram rejected the alert.")
+
+                print("Telegram alert sent successfully.")
+                return
+
+        except Exception as exc:
+            print(f"Telegram attempt {attempt + 1}/3 failed: {exc}")
+
+            if attempt == 2:
+                raise
+
+            time.sleep(2 * (attempt + 1))
 
 def load_state():
     try:
