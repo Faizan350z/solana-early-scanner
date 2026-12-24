@@ -89,6 +89,11 @@ def rugcheck_report(mint):
             "freeze_authority": token.get("freezeAuthority"),
             "risks": report.get("risks") or [],
             "top_holders": report.get("topHolders") or [],
+            "top10_holder_pct": sum(
+                float(holder.get("pct") or 0)
+                for holder in (report.get("topHolders") or [])[:10]
+                if isinstance(holder, dict)
+            ),
             "insider_networks": report.get("insiderNetworks") or [],
             "graph_insiders_detected": report.get("graphInsidersDetected"),
             "creator_tokens": report.get("creatorTokens"),
