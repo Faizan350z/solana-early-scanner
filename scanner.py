@@ -90,6 +90,7 @@ def rugcheck_report(mint):
             "risks": report.get("risks") or [],
             "top_holders": report.get("topHolders") or [],
             "insider_networks": report.get("insiderNetworks") or [],
+            "graph_insiders_detected": report.get("graphInsidersDetected"),
             "creator_tokens": report.get("creatorTokens"),
             "creator": report.get("creator"),
             "creator_balance": report.get("creatorBalance"),
