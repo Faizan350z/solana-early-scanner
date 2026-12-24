@@ -11,11 +11,11 @@ GT = "https://api.geckoterminal.com/api/v2"
 DEX = "https://api.dexscreener.com"
 STATE = Path("scanner_state.json")
 
-MAX_AGE_SECONDS = 120
+MAX_AGE_SECONDS = 600
 MIN_LIQUIDITY_USD = 10_000
-MIN_M5_BUYS = 10
+MIN_M5_BUYS = 8
 MIN_M5_VOLUME_USD = 500
-BUY_SELL_RATIO = 1.2
+BUY_SELL_RATIO = 1.5
 MAX_ALERTS_PER_RUN = 5
 
 def get_json(url):
