@@ -137,12 +137,14 @@ def main():
         dex_url = pair.get("url") or f"https://dexscreener.com/solana/{pair.get('pairAddress','')}"
         rug_url = f"https://rugcheck.xyz/tokens/{mint}"
         solscan_url = f"https://solscan.io/token/{mint}"
+        fomo_url = f"https://fomo.family/coin?address={mint}&chainId=1399811149&r=FaizanDxb&source=share_link"
 
         message = (
             "🔎 SOLANA NEW-POOL WATCHLIST\n"
             "NOT a buy signal — manual checks required\n\n"
             f"Token: {name} ({symbol})\n"
             f"CA: {mint}\n"
+            f"🚀 OPEN IN FOMO:\n{fomo_url}\n\n"
             f"Age: {int(age)} seconds\n"
             f"Liquidity: {fmt_usd(liq)}\n"
             f"5m buys/sells: {buys}/{sells} (ratio {ratio:.2f})\n"
