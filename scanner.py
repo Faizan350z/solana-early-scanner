@@ -171,4 +171,7 @@ def main():
     print(f"Scanned {len(pools)} newest pools; sent {min(len(candidates), MAX_ALERTS_PER_RUN)} watchlist alert(s).")
 
 if __name__ == "__main__":
+
+    send_telegram("✅ TEST: Solana scanner Telegram notifications are working!")
+
     main()
