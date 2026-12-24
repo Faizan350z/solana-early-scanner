@@ -75,14 +75,16 @@ def rugcheck_report(mint):
     try:
         report = get_json(url)
 
-        if not isinstance(report, dict) or not report.get("token"):
+        if not isinstance(report, dict) or not isinstance(report.get("token"), dict):
             return {"available": False}
 
-        token = report.get("token") or {}
+        token = report["token"]
 
         return {
             "available": True,
             "score": report.get("score_normalised"),
+            "mint_authority_known": "mintAuthority" in token,
+            "freeze_authority_known": "freezeAuthority" in token,
             "mint_authority": token.get("mintAuthority"),
             "freeze_authority": token.get("freezeAuthority"),
             "risks": report.get("risks") or [],
