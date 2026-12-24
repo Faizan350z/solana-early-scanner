@@ -146,6 +146,7 @@ def main():
             "🔎 SOLANA NEW-POOL WATCHLIST\n"
             "NOT a buy signal — manual checks required\n\n"
             f"Token: {name} ({symbol})\n"
+            f"CA: {mint}\n"
             f"Age: {int(age)} seconds\n"
             f"Liquidity: {fmt_usd(liq)}\n"
             f"5m buys/sells: {buys}/{sells} (ratio {ratio:.2f})\n"
