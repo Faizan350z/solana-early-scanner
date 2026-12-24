@@ -78,7 +78,11 @@ def dexscreener_pair(token_address, pool_id):
         if p.get("pairAddress", "").lower() == pool_address.lower()
     ]
 
-    return matching[0] if matching else None
+    if not matching:
+        print(f"POOL MISMATCH: GeckoTerminal={pool_id} | DexScreener pairs={[p.get('pairAddress') for p in pairs[:3]]}")
+        return None
+
+    return matching[0]
 
 def fmt_usd(value):
     try:
