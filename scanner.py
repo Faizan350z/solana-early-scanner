@@ -98,6 +98,48 @@ def rugcheck_report(mint):
         return {"available": False}
 
 
+def format_rugcheck(mint):
+    check = rugcheck_report(mint)
+
+    if not check["available"]:
+        return "🛡️ RUGCHECK: NOT CHECKED (report unavailable)"
+
+    lines = ["🛡️ RUGCHECK SECURITY CHECK"]
+
+    score = check.get("score")
+    if score is not None:
+        lines.append(f"Risk score: {score}/100 (higher = more risk)")
+
+    if check.get("mint_authority_known"):
+        status = "ACTIVE ⚠️" if check.get("mint_authority") else "REVOKED"
+    else:
+        status = "UNKNOWN"
+    lines.append(f"Mint authority: {status}")
+
+    if check.get("freeze_authority_known"):
+        status = "ACTIVE ⚠️" if check.get("freeze_authority") else "REVOKED"
+    else:
+        status = "UNKNOWN"
+    lines.append(f"Freeze authority: {status}")
+
+    risks = check.get("risks") or []
+    if risks:
+        lines.append("Reported risks:")
+        for risk in risks[:3]:
+            if isinstance(risk, dict):
+                name = risk.get("name") or "Unnamed risk"
+                level = risk.get("level") or "unknown"
+                lines.append(f"• {name} ({level})")
+    else:
+        lines.append("No risk flags returned by RugCheck.")
+
+    networks = check.get("insider_networks") or []
+    if networks:
+        lines.append(f"Insider networks detected: {len(networks)}")
+
+    return "\n".join(lines)
+    
+
 def load_state():
     try:
         return set(json.loads(STATE.read_text()).get("sent", []))
