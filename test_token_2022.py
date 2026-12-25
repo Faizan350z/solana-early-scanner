@@ -1,5 +1,5 @@
 import json
-from dev_tracker import rpc_call
+from dev_tracker import rpc_call, extract_token_activity, encode_base58
 
 # Verified real mainnet transaction whose Solana Explorer logs show
 # Token-2022 InitializeMint2.
@@ -59,6 +59,21 @@ def main():
             f"Parsed mint instructions: {json.dumps(found, indent=2)}"
         )
 
+    actual, _ = extract_token_activity(tx, "test-wallet", SIGNATURE, "test")
+    assert any(m["mint_address"] == match["mint"] and m["token_program"] == "TOKEN_2022" for m in actual)
+    raw = {"programId": TOKEN_2022_ID, "accounts": ["raw-mint"],
+           "data": encode_base58(bytes([20, 9]) + bytes(range(32)) + bytes([0]))}
+    account = {"programId": TOKEN_2022_ID, "parsed": {"type": "initializeAccount3",
+               "info": {"mint": "existing-mint", "account": "account", "owner": "wallet"}}}
+    fixture = {"meta": {"err": None, "innerInstructions": [{"instructions": [raw, account]}]},
+               "transaction": {"message": {"instructions": []}}}
+    mints, accounts = extract_token_activity(fixture, "wallet", "fixture", "test")
+    assert len(mints) == 1 and mints[0]["mint_address"] == "raw-mint"
+    assert mints[0]["instruction_source"] == "inner"
+    assert len(accounts) == 1 and accounts[0]["mint"] == "existing-mint"
+    fixture["meta"]["err"] = {"failed": True}
+    assert extract_token_activity(fixture, "wallet", "fixture", "test") == ([], [])
+    print("PASS: Production parser, raw inner mint, account separation and failed transaction checks.")
     print("PASS: Real mainnet Token-2022 mint initialization detected.")
     print(json.dumps(match, indent=2))
 
