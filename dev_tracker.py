@@ -9,7 +9,7 @@ RPC_URL = "https://api.mainnet.solana.com"
 MAX_TRANSACTIONS = 50
 
 
-def rpc_call(method, params):
+def rpc_call(method, params, *, timeout=20):
     """Send a JSON-RPC request to Solana."""
 
     payload = json.dumps({
@@ -29,7 +29,7 @@ def rpc_call(method, params):
         method="POST"
     )
 
-    with urlopen(req, timeout=20) as response:
+    with urlopen(req, timeout=timeout) as response:
         result = json.loads(response.read().decode("utf-8"))
 
     if "error" in result:
@@ -115,15 +115,16 @@ def extract_token_activity(tx, wallet, signature, date):
     return list(mints.values()), list(accounts.values())
 
 
-def get_creator_history(wallet):
+def get_creator_history(wallet, *, max_transactions=MAX_TRANSACTIONS, rpc_timeout=20):
     """Retrieve recent transactions with conservative rate limiting."""
 
     signatures = []
     before_signature = None
     pagination_complete = True
+    rate_limited = False
 
-    while len(signatures) < MAX_TRANSACTIONS:
-        remaining = MAX_TRANSACTIONS - len(signatures)
+    while len(signatures) < max_transactions:
+        remaining = max_transactions - len(signatures)
 
 
         options = {"limit": min(20, remaining)}
@@ -134,8 +135,13 @@ def get_creator_history(wallet):
         try:
             batch = rpc_call(
                 "getSignaturesForAddress",
-                [wallet, options]
+                [wallet, options], timeout=rpc_timeout
             )
+        except HTTPError as exc:
+            rate_limited = exc.code == 429
+            pagination_complete = False
+            print(f"Signature history lookup failed: HTTP {exc.code}")
+            break
         except Exception as exc:
             print(f"Signature history lookup failed: {exc}")
             pagination_complete = False
@@ -156,7 +162,7 @@ def get_creator_history(wallet):
 
         time.sleep(1)
 
-    if not signatures:
+    if not signatures and not pagination_complete:
         return None
 
     transactions = []
@@ -165,10 +171,11 @@ def get_creator_history(wallet):
     token_account_details = []
     failed_transactions = 0
     checked_transactions = 0
-    rate_limited = False
 
-    # Examine up to MAX_TRANSACTIONS detailed transactions.
-    for item in signatures[:MAX_TRANSACTIONS]:
+    # Examine up to the requested number of detailed transactions.
+    for item in signatures[:max_transactions]:
+        if rate_limited:
+            break
         signature = item.get("signature")
 
         if not signature:
@@ -188,7 +195,7 @@ def get_creator_history(wallet):
                         "encoding": "jsonParsed",
                         "maxSupportedTransactionVersion": 0
                     }
-                ]
+                ], timeout=rpc_timeout
             )
 
         except HTTPError as exc:
@@ -238,14 +245,14 @@ def get_creator_history(wallet):
         "possible_mint_addresses": sorted(mint_addresses),
         "mint_details": mint_details,
         "token_account_initializations": token_account_details,
-        "history_sample_limit": MAX_TRANSACTIONS,
+        "history_sample_limit": max_transactions,
         "history_is_full_wallet_history": False,
         "recent_transactions": transactions,
         "rate_limited": rate_limited,
         "history_complete": (
             pagination_complete
             and not rate_limited
-            and checked_transactions == min(MAX_TRANSACTIONS, len(signatures))
+            and checked_transactions == min(max_transactions, len(signatures))
         )
     }
 

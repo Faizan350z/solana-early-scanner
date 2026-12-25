@@ -20,7 +20,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
 
     steps:
       - name: Check out scanner
@@ -32,16 +32,33 @@ jobs:
           python-version: "3.12"
 
       - name: Restore scanner history
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: scanner_state.json
           key: scanner-state-${{ github.run_id }}
           restore-keys: |
             scanner-state-
 
-      -  name: Run scanner
-         env:
+      - name: Run scanner
+        timeout-minutes: 3
+        env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RUGCHECK_TEST_MODE: ${{ inputs.rugcheck_test_mode }}
-         run:  python scanner.py
+        run: python scanner.py
+
+      - name: Save scanner history
+        if: ${{ success() && inputs.rugcheck_test_mode != true }}
+        uses: actions/cache/save@v4
+        with:
+          path: scanner_state.json
+          key: scanner-state-${{ github.run_id }}
+
+      - name: Developer history follow-ups
+        if: ${{ success() && inputs.rugcheck_test_mode != true }}
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python developer_followup.py

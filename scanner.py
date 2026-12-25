@@ -10,6 +10,8 @@ from urllib.error import HTTPError, URLError
 GT = "https://api.geckoterminal.com/api/v2"
 DEX = "https://api.dexscreener.com"
 STATE = Path("scanner_state.json")
+DEVELOPER_QUEUE = Path("developer_queue.json")
+MAX_DEVELOPER_WALLETS = 2
 
 MAX_AGE_SECONDS = 600
 MIN_LIQUIDITY_USD = 5_000
@@ -112,8 +114,9 @@ def rugcheck_report(mint):
         return {"available": False}
 
 
-def format_rugcheck(mint):
-    check = rugcheck_report(mint)
+def format_rugcheck(mint, check=None):
+    if check is None:
+        check = rugcheck_report(mint)
 
     if not check["available"]:
         return "🛡️ RUGCHECK: NOT CHECKED (report unavailable)"
@@ -319,6 +322,8 @@ def calculate_score(liq, buys, volume, ratio, age):
     return total
     
 def main():
+    # Queue is run-local, never restored from the alert history cache.
+    DEVELOPER_QUEUE.unlink(missing_ok=True)
     if os.environ.get("RUGCHECK_TEST_MODE") == "true":
         test_mint = "6jXqxdoM6eprZDTq25DaqRftB5bL2XxmLa4ru3p2BAGS"
 
@@ -409,7 +414,11 @@ def main():
         solscan_url = f"https://solscan.io/token/{mint}"
         fomo_url = f"https://fomo.family/coin?address={mint}&chainId=1399811149&r=FaizanDxb&source=share_link"
 
-        rugcheck_text = format_rugcheck(mint)
+        check = rugcheck_report(mint)
+        rugcheck_text = format_rugcheck(mint, check)
+        creator = check.get("creator") if check.get("available") else None
+        if not isinstance(creator, str) or not creator.strip():
+            creator = None
         
         message = (
             "🔎 SOLANA NEW-POOL WATCHLIST\n"
@@ -435,14 +444,28 @@ def main():
             "Never connect your wallet to a scanner or share your seed phrase."
         )
 
-        candidates.append((score, liq, key, message))
+        candidates.append((score, liq, key, message, mint, creator))
 
     candidates.sort(reverse=True, key=lambda x: (x[0], x[1]))
-    for _, _, key, message in candidates[:MAX_ALERTS_PER_RUN]:
-        send_telegram(message)
+    developer_queue = []
+    selected_wallets = set()
+    for _, _, key, message, mint, creator in candidates[:MAX_ALERTS_PER_RUN]:
+        if not creator:
+            status = "Creator unknown — developer history not checked."
+        elif creator in selected_wallets or len(selected_wallets) < MAX_DEVELOPER_WALLETS:
+            status = f"Creator (RugCheck): {creator}\nLimited developer history follow-up queued."
+            selected_wallets.add(creator)
+        else:
+            status = f"Creator (RugCheck): {creator}\nDeveloper history not checked — per-run limit."
+        send_telegram(f"{message}\n\n👤 DEVELOPER: {status}")
         sent.add(key)
-        
+        if creator in selected_wallets:
+            developer_queue.append({"mint": mint, "creator": creator})
+
     save_state(sent)
+    # All primary alerts and their state are saved before the separate RPC step.
+    if developer_queue:
+        DEVELOPER_QUEUE.write_text(json.dumps(developer_queue))
     
     print(f"Scanned {len(pools)} newest pools; sent {min(len(candidates), MAX_ALERTS_PER_RUN)} watchlist alert(s).")
 
