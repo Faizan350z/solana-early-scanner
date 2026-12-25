@@ -1,79 +1,189 @@
 import json
 import sys
 import time
+from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
-RUGCHECK = "https://api.rugcheck.xyz/v1"
+RPC_URL = "https://api.mainnet.solana.com"
+MAX_TRANSACTIONS = 20
 
 
-def get_json(url, retries=2):
-    """Fetch JSON with basic retry handling."""
+def rpc_call(method, params):
+    """Send a JSON-RPC request to Solana."""
 
-    for attempt in range(retries + 1):
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params
+    }).encode("utf-8")
+
+    req = Request(
+        RPC_URL,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "SolanaEarlyScanner/1.0"
+        },
+        method="POST"
+    )
+
+    with urlopen(req, timeout=20) as response:
+        result = json.loads(response.read().decode("utf-8"))
+
+    if "error" in result:
+        raise RuntimeError(result["error"])
+
+    return result.get("result")
+
+
+def get_creator_history(wallet):
+    """Retrieve recent transactions for a creator wallet."""
+
+    signatures = rpc_call(
+        "getSignaturesForAddress",
+        [wallet, {"limit": MAX_TRANSACTIONS}]
+    )
+
+    if not isinstance(signatures, list):
+        return None
+
+    transactions = []
+    mint_addresses = set()
+    failed_transactions = 0
+    checked_transactions = 0
+
+    for item in signatures:
+        signature = item.get("signature")
+
+        if not signature:
+            continue
+
+        if item.get("err") is not None:
+            failed_transactions += 1
+
+        time.sleep(0.25)
+
         try:
-            req = Request(
-                url,
-                headers={
-                    "User-Agent": "SolanaEarlyScanner/1.0",
-                    "Accept": "application/json"
-                }
+            tx = rpc_call(
+                "getTransaction",
+                [
+                    signature,
+                    {
+                        "encoding": "jsonParsed",
+                        "maxSupportedTransactionVersion": 0
+                    }
+                ]
             )
 
-            with urlopen(req, timeout=15) as response:
-                return json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            print(f"Transaction lookup failed: {exc}")
+            continue
 
-        except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-            print(f"RugCheck request failed: {exc}")
+        if not isinstance(tx, dict):
+            continue
 
-            if attempt < retries:
-                time.sleep(attempt + 1)
+        checked_transactions += 1
 
-    return None
+        timestamp = tx.get("blockTime")
+
+        if timestamp:
+            date = datetime.fromtimestamp(
+                timestamp, timezone.utc
+            ).isoformat()
+        else:
+            date = "Unknown"
+
+        transactions.append({
+            "signature": signature,
+            "date": date,
+            "failed": item.get("err") is not None
+        })
+
+        meta = tx.get("meta") or {}
+        message = (
+            (tx.get("transaction") or {})
+            .get("message") or {}
+        )
+
+        instructions = list(message.get("instructions") or [])
+
+        for group in meta.get("innerInstructions") or []:
+            instructions.extend(group.get("instructions") or [])
+
+        for instruction in instructions:
+            parsed = instruction.get("parsed")
+
+            if not isinstance(parsed, dict):
+                continue
+
+            instruction_type = parsed.get("type")
+            info = parsed.get("info") or {}
+
+            if instruction_type in (
+                "initializeMint",
+                "initializeMint2"
+            ):
+                mint = info.get("mint")
+
+                if isinstance(mint, str):
+                    mint_addresses.add(mint)
+
+    return {
+        "transactions_found": len(signatures),
+        "transactions_checked": checked_transactions,
+        "failed_transactions": failed_transactions,
+        "possible_mint_initializations": len(mint_addresses),
+        "possible_mint_addresses": sorted(mint_addresses),
+        "recent_transactions": transactions
+    }
 
 
 def analyse_developer(token_address):
-    """
-    Analyse creator information returned by RugCheck.
+    """Combine RugCheck creator information and Solana history."""
 
-    Creator history is only reported when RugCheck supplies it.
-    Missing data is never treated as proof of suspicious activity.
-    """
-
-    report = get_json(
-        f"{RUGCHECK}/tokens/{token_address}/report"
+    report_url = (
+        f"https://api.rugcheck.xyz/v1/tokens/"
+        f"{token_address}/report"
     )
 
-    if not isinstance(report, dict):
-        return {
-            "available": False,
-            "classification": "UNKNOWN",
-            "reason": "RugCheck report unavailable"
-        }
+    req = Request(
+        report_url,
+        headers={"User-Agent": "SolanaEarlyScanner/1.0"}
+    )
+
+    with urlopen(req, timeout=20) as response:
+        report = json.loads(response.read().decode("utf-8"))
 
     creator = report.get("creator")
-    creator_tokens = report.get("creatorTokens")
 
-    if not isinstance(creator_tokens, list):
-        creator_tokens = []
+    if not isinstance(creator, str) or not creator:
+        return {
+            "available": False,
+            "classification": "CREATOR UNKNOWN"
+        }
 
-    creator_balance = report.get("creatorBalance")
+    history = get_creator_history(creator)
+
+    if history is None:
+        return {
+            "available": True,
+            "creator": creator,
+            "history_available": False,
+            "classification": "INCOMPLETE DATA"
+        }
 
     return {
         "available": True,
         "token": token_address,
         "creator": creator,
-        "creator_identified": bool(creator),
-        "creator_tokens_available": isinstance(
-            report.get("creatorTokens"), list
-        ),
-        "creator_tokens_count": len(creator_tokens),
-        "creator_tokens": creator_tokens[:30],
-        "creator_balance": creator_balance,
-        "classification": (
-            "CREATOR IDENTIFIED - REVIEW HISTORY"
-            if creator
-            else "CREATOR UNKNOWN"
+        "history_available": True,
+        "history": history,
+        "classification": "ACTIVITY FOUND - MANUAL REVIEW REQUIRED",
+        "warning": (
+            "Transaction history does not prove a rug pull "
+            "or establish developer ownership of every token."
         )
     }
 
@@ -84,6 +194,10 @@ if __name__ == "__main__":
         print("Usage: python dev_tracker.py TOKEN_ADDRESS")
         sys.exit(1)
 
-    result = analyse_developer(sys.argv[1])
+    try:
+        result = analyse_developer(sys.argv[1])
+        print(json.dumps(result, indent=2))
 
-    print(json.dumps(result, indent=2))
+    except Exception as exc:
+        print(f"Developer analysis failed: {exc}")
+        sys.exit(1)
