@@ -192,7 +192,11 @@ def analyse_developer(token_address):
         "creator": creator,
         "history_available": True,
         "history": history,
-        "classification": "ACTIVITY FOUND - MANUAL REVIEW REQUIRED",
+        "classification": (
+            "POSSIBLE TOKEN LAUNCHES FOUND - REVIEW REQUIRED"
+            if history["possible_mint_initializations"] > 0
+            else "CREATOR IDENTIFIED - LIMITED HISTORY CHECKED"
+        ),
         "warning": (
             "Transaction history does not prove a rug pull "
             "or establish developer ownership of every token."
