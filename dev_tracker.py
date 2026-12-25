@@ -139,12 +139,20 @@ def get_creator_history(wallet):
                 if isinstance(mint, str):
                     mint_addresses.add(mint)
 
+                    mint_details.append({
+                        "mint_address": mint,
+                        "creator_wallet": wallet,
+                        "transaction_signature": signature,
+                        "date": date
+                    })
+
     return {
         "transactions_found": len(signatures),
         "transactions_checked": checked_transactions,
         "failed_transactions": failed_transactions,
         "possible_mint_initializations": len(mint_addresses),
         "possible_mint_addresses": sorted(mint_addresses),
+        "mint_details": mint_details,
         "recent_transactions": transactions,
         "rate_limited": rate_limited,
         "history_complete": (
