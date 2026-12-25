@@ -1,0 +1,84 @@
+"""Optional always-on runner for a VM or laptop; do not run alongside scheduled Actions."""
+import argparse
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+QUEUE_NAMES = ("developer_queue.json", "whale_queue.json")
+MAX_PENDING_ENRICHMENTS = 4
+
+
+def configure_env(source):
+    env = dict(source)
+    if not env.get("TELEGRAM_BOT_TOKEN", "").strip() or not env.get("TELEGRAM_CHAT_ID", "").strip():
+        raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the host environment.")
+    dev_token = env.get("DEV_TELEGRAM_BOT_TOKEN", "").strip()
+    if not env.get("DEV_TELEGRAM_CHAT_ID", "").strip():
+        env["DEV_TELEGRAM_CHAT_ID"] = env["TELEGRAM_CHAT_ID"]
+    enabled = bool(dev_token and dev_token != env["TELEGRAM_BOT_TOKEN"].strip())
+    env["DEV_TELEGRAM_ENABLED"] = str(enabled).lower()
+    env["RUGCHECK_TEST_MODE"] = "false"
+    return env
+
+
+def run_script(script, cwd, env, timeout):
+    try:
+        return subprocess.run([sys.executable, str(ROOT / script)], cwd=cwd,
+                              env=env, timeout=timeout, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"{script}: {type(exc).__name__}", flush=True)
+        return False
+
+
+def enrich(snapshot, env):
+    # Immutable copy of run-local queues prevents the next scan from overwriting them.
+    with tempfile.TemporaryDirectory(prefix="scanner-enrichment-") as directory:
+        cwd = Path(directory)
+        for name, data in snapshot.items():
+            (cwd / name).write_bytes(data)
+        run_script("whale_tracker.py", cwd, env, 60)
+        run_script("developer_followup.py", cwd, env, 60)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--interval", type=int, default=30,
+                        help="Minimum seconds between scans (minimum 30)")
+    args = parser.parse_args()
+    if args.interval < 30:
+        parser.error("Use at least 30 seconds for the public market API.")
+    try:
+        env = configure_env(os.environ)
+    except ValueError as exc:
+        parser.error(str(exc))
+    cwd = Path.cwd()
+    print("Continuous scanner started. Do not run scheduled Actions at the same time.", flush=True)
+    print("Polling cadence is not an alert-latency guarantee.", flush=True)
+    pending = set()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        try:
+            while True:
+                started = time.monotonic()
+                pending = {job for job in pending if not job.done()}
+                ok = run_script("scanner.py", cwd, env, 150)
+                if ok and env["DEV_TELEGRAM_ENABLED"] == "true":
+                    snapshot = {name: (cwd/name).read_bytes() for name in QUEUE_NAMES
+                                if (cwd/name).is_file()}
+                    if snapshot:
+                        if len(pending) < MAX_PENDING_ENRICHMENTS:
+                            pending.add(worker.submit(enrich, snapshot, env))
+                        else:
+                            print("Enrichment backlog full: supplemental checks skipped for this run; primary alerts unaffected.", flush=True)
+                interval = args.interval if ok else max(args.interval, 60)
+                time.sleep(max(0, interval - (time.monotonic() - started)))
+        except KeyboardInterrupt:
+            print("Stopping continuous scanner; finishing pending enrichment.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
