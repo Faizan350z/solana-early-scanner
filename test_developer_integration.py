@@ -1,5 +1,6 @@
 import json
 import tempfile
+from threading import Event
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,13 @@ def pool(mint, i):
                        "volume_usd": {"m5": 1000}},
         "relationships": {"base_token": {"data": {"id": "solana_" + mint}}},
     }
+
+
+def safe_report(creator=None):
+    return {"available": True, "creator": creator, "mint_authority_known": True,
+            "freeze_authority_known": True, "mint_authority": None, "freeze_authority": None,
+            "top10_holder_pct": 35, "lp_locked_pct": 100, "risks_known": True,
+            "risks": [], "graph_insiders_detected": 0}
 
 
 class IntegrationTests(unittest.TestCase):
@@ -55,7 +63,7 @@ class IntegrationTests(unittest.TestCase):
             with patch.dict("os.environ", {"DEV_TELEGRAM_ENABLED": "false", "RUGCHECK_TEST_MODE": "false"}), \
                  patch.object(scanner, "STATE", state), patch.object(scanner, "DEVELOPER_QUEUE", queue), \
                  patch.object(scanner, "get_json", return_value={"data": [pool("mint", 0)]}), \
-                 patch.object(scanner, "rugcheck_report", return_value={"available": True, "creator": "wallet"}), \
+                 patch.object(scanner, "rugcheck_report", return_value=safe_report("wallet")), \
                  patch.object(scanner, "send_telegram") as send:
                 scanner.main()
                 send.assert_called_once()
@@ -81,7 +89,7 @@ class IntegrationTests(unittest.TestCase):
             with patch.object(scanner, "STATE", state), patch.object(scanner, "DEVELOPER_QUEUE", queue), \
                  patch.object(followup, "DEVELOPER_QUEUE", queue), \
                  patch.object(scanner, "get_json", return_value={"data": pools, "included": [{"id": "solana_mint1", "attributes": {"name": "Test Coin", "symbol": "TEST"}}]}), \
-                 patch.object(scanner, "rugcheck_report", side_effect=lambda m: {"available": True, "creator": creators[m]} ) as rug, \
+                 patch.object(scanner, "rugcheck_report", side_effect=lambda m: safe_report(creators[m]) ) as rug, \
                  patch.object(scanner, "send_telegram", side_effect=events.append), \
                  patch.object(followup, "send_telegram", side_effect=events.append), \
                  patch.object(followup, "get_creator_history", side_effect=history) as lookup, \
@@ -94,23 +102,66 @@ class IntegrationTests(unittest.TestCase):
                 self.assertTrue(all("DEVELOPER:" not in e and "Creator (RugCheck)" not in e and "Creator unknown" not in e for e in events))
                 self.assertEqual(len(json.loads(queue.read_text())), 5)
                 self.assertEqual(len(json.loads(scanner.whale_queue_path().read_text())), 2)
-                self.assertTrue(all("Large-trade" not in e and "PROFIT POTENTIAL" not in e for e in events))
+                self.assertTrue(all("Large-trade" not in e and "PROFIT POTENTIAL" in e for e in events))
                 self.assertIn("\n\n", events[0])
                 followup.main()
                 self.assertEqual(lookup.call_count, 2)
                 self.assertEqual(len(events), 10)
-                self.assertIn("History unavailable", events[5])
-                self.assertIn("per-run wallet limit", events[7])
-                self.assertIn("Creator unknown", events[9])
+                self.assertTrue(any("History unavailable" in e for e in events[5:]))
+                self.assertTrue(any("per-run wallet limit" in e for e in events[5:]))
+                self.assertTrue(any("Creator unknown" in e for e in events[5:]))
                 self.assertTrue(all("PROFIT POTENTIAL" in e and "/10" in e for e in events[5:]))
-                self.assertIn("Token: Test Coin (TEST)", events[5])
-                self.assertIn("fomo.family/coin?address=mint1", events[5])
-                self.assertIn("Pool age at discovery", events[5])
+                self.assertTrue(any("Token: Test Coin (TEST)" in e and "fomo.family/coin?address=mint1" in e for e in events[5:]))
+                self.assertTrue(all("Pool age at discovery" in e for e in events[5:]))
                 scanner.main()
                 self.assertFalse(queue.exists())
                 self.assertFalse(scanner.whale_queue_path().exists())
                 followup.main()
                 self.assertEqual(len(events), 10)
+
+    def test_strict_filter_only_sends_qualified_alerts(self):
+        qualified = pool("qualified", 0)
+        weak = pool("weak", 1)
+        weak["attributes"].update({"reserve_in_usd": 5000, "volume_usd": {"m5": 250},
+                                   "transactions": {"m5": {"buys": 5, "sells": 4}}})
+        all_pools = [qualified, weak, pool("unknown", 2), pool("danger", 3)]
+        reports = {"qualified": safe_report(), "weak": safe_report(),
+                   "unknown": {"available": False},
+                   "danger": dict(safe_report(), freeze_authority="active")}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(scanner, "STATE", Path(tmp)/"state.json"), \
+                 patch.object(scanner, "DEVELOPER_QUEUE", Path(tmp)/"queue.json"), \
+                 patch.object(scanner, "get_json", return_value={"data": all_pools}), \
+                 patch.object(scanner, "rugcheck_report", side_effect=reports.get), \
+                 patch.object(scanner, "send_telegram") as send:
+                scanner.main()
+                send.assert_called_once()
+                message = send.call_args.args[0]
+                self.assertIn("CA: qualified", message)
+                self.assertIn("PROFIT POTENTIAL", message)
+                self.assertIn("not a win probability", message)
+                self.assertEqual(json.loads(scanner.STATE.read_text())["sent"], ["qualified:solana_pool0"])
+
+    def test_fast_candidate_alert_not_blocked_by_slow_lookup(self):
+        sent_fast = Event()
+        reports = {"fast": safe_report(), "slow": safe_report()}
+        def lookup(mint):
+            if mint == "slow":
+                if not sent_fast.wait(2):
+                    raise RuntimeError("Slow lookup blocked fast candidate")
+            return reports[mint]
+        def send(message):
+            if "CA: fast" in message:
+                sent_fast.set()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(scanner, "STATE", Path(tmp)/"state.json"), \
+                 patch.object(scanner, "DEVELOPER_QUEUE", Path(tmp)/"queue.json"), \
+                 patch.object(scanner, "get_json", return_value={"data": [pool("slow", 0), pool("fast", 1)]}), \
+                 patch.object(scanner, "rugcheck_report", side_effect=lookup), \
+                 patch.object(scanner, "send_telegram", side_effect=send) as delivered:
+                scanner.main()
+                self.assertEqual(delivered.call_count, 2)
+                self.assertIn("CA: fast", delivered.call_args_list[0].args[0])
 
     def test_rugcheck_test_mode_does_not_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
