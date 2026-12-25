@@ -19,6 +19,14 @@ SUPPORT = {"ComputeBudget111111111111111111111111111111",
 ADDRESS = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 MAX_ROWS = 100
 MAX_WALLETS = 2
+
+
+class HistoryUnavailable(Exception):
+    """Sanitized provider error. Never include the endpoint or API key."""
+    def __init__(self, reason, code=None):
+        self.reason = reason
+        self.code = code
+        super().__init__(reason)
 DAYS = 30
 MIN_CYCLES = 10
 
@@ -39,12 +47,18 @@ def fetch_history(wallet, cutoff, key=None):
     # Never log exception text or request URL: it contains the secret.
     with urlopen(req, timeout=5) as response:
         data = json.loads(response.read(12_000_001))
+    if not isinstance(data, dict):
+        raise HistoryUnavailable("invalid response")
     result = data.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("data"), list):
-        raise ValueError("Helius history unavailable")
+        error = data.get("error") or {}
+        code = error.get("code") if isinstance(error, dict) else None
+        if not isinstance(code, int):
+            code = None
+        raise HistoryUnavailable("RPC response missing history", code)
     rows = result["data"]
     if len(rows) > MAX_ROWS:
-        raise ValueError("Unexpected history size")
+        raise HistoryUnavailable("unexpected response row count")
     return rows, bool(result.get("paginationToken"))
 
 
@@ -250,8 +264,15 @@ def live_probe():
             latest = max(datetime.fromisoformat(r["attributes"]["block_timestamp"].replace("Z", "+00:00")) for r in rows)
             sample = whale_tracker.summarize(rows, mint, pool["attributes"].get("reserve_in_usd"), now=latest)
             for candidate in sample["wallet_candidates"][:2]:
-                trial = verify(candidate["wallet"], int(time.time()))
-                print("Live observed-wallet sample:", json.dumps(trial))
+                try:
+                    trial = verify(candidate["wallet"], int(time.time()))
+                    print("Live observed-wallet sample:", json.dumps(trial))
+                except Exception as exc:
+                    print("Observed-wallet history unavailable:", type(exc).__name__,
+                          getattr(exc, "code", None), exc.reason if isinstance(exc, HistoryUnavailable) else "")
+                    # Don't stop testing a second candidate for wallet-specific failures.
+                    if getattr(exc, "code", None) in (401, 403, 429, -32005):
+                        break
     except Exception as exc:
         print("Optional live observed-wallet probe unavailable:", type(exc).__name__)
     return 0

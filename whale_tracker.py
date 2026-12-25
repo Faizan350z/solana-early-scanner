@@ -144,9 +144,12 @@ def enrich_profitability(result, mint, budget):
         try:
             report = smart_money.verify(candidate["wallet"], candidate["cutoff"], excluded_mint=mint)
         except Exception as exc:
-            print(f"Helius wallet check unavailable: {type(exc).__name__}")
+            print(f"Helius wallet check unavailable: {type(exc).__name__}; "
+                  f"code={getattr(exc, 'code', None)}")
             result["wallet_history_status"] = "API unavailable or rate limited"
-            # Stop further requests on any failure; free-first best effort.
+            # Only wallet-specific RPC errors may consume the remaining bounded attempt.
+            if isinstance(exc, smart_money.HistoryUnavailable) and exc.code not in (401, 403, 429, -32005):
+                continue
             return 0
         result["wallet_history"].append({**candidate, **report})
     result["wallet_history_status"] = "Bounded historical sample" if result["wallet_history"] else "No candidates or per-run limit"
