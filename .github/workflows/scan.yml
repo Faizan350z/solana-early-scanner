@@ -2,6 +2,10 @@
 name: Solana early-launch scanner
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/scan.yml"
   schedule:
     - cron: "*/5 * * * *"
 
