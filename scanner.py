@@ -2,7 +2,8 @@ import json
 import os
 import sys
 import time
-from profit_potential import holder_pct, security_snapshot
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from profit_potential import holder_pct, security_snapshot, score_potential
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -25,6 +26,9 @@ MIN_M5_BUYS = 5
 MIN_M5_VOLUME_USD = 250
 BUY_SELL_RATIO = 1.2
 MAX_ALERTS_PER_RUN = 5
+MIN_PROFIT_POTENTIAL = 7.0
+MIN_POTENTIAL_COVERAGE = 90
+RUGCHECK_WORKERS = 3
 
 def get_json(url):
     req = Request(url, headers={
@@ -349,7 +353,6 @@ def main():
         print("RugCheck test completed.")
         return
 
-    now = datetime.now(timezone.utc)
     sent = load_state()
     try:
         payload = get_json(f"{GT}/networks/solana/new_pools?include=base_token&page=1")
@@ -357,6 +360,7 @@ def main():
         print(f"Could not fetch GeckoTerminal new pools: {exc}")
         sys.exit(1)
 
+    now = datetime.now(timezone.utc)
     pools = payload.get("data", [])
     candidates = []
     included_by_id = {
@@ -419,76 +423,115 @@ def main():
         price = attrs.get("base_token_price_usd") or "unknown"
 
         pool_address = attrs.get("address") or pool_id.removeprefix("solana_")
-        dex_url = f"https://www.geckoterminal.com/solana/pools/{pool_address}"
+        candidates.append({
+            "score": score, "key": key, "mint": mint,
+            "pool_address": pool_address, "name": name, "symbol": symbol,
+            "price": price, "created_dt": created_dt, "age": int(age),
+            "metrics": {"liquidity": liq, "volume": volume, "buys": buys, "sells": sells},
+        })
 
-        rug_url = f"https://rugcheck.xyz/tokens/{mint}"
-        solscan_url = f"https://solscan.io/token/{mint}"
-        fomo_url = fomo_link(mint)
-
-        check = rugcheck_report(mint)
-        rugcheck_text = format_rugcheck(mint, check)
-        creator = check.get("creator") if check.get("available") else None
-        if not isinstance(creator, str) or not creator.strip():
-            creator = None
-        
-        message = (
-            "🔎 SOLANA NEW-POOL WATCHLIST\n"
-            "NOT a buy signal — manual checks required\n\n"
-            f"Token: {name} ({symbol})\n\n"
-            f"CA: {mint}\n\n"
-            f"⭐ EARLY TOKEN SCORE: {score}/100\n\n"
-            f"🚀 OPEN IN FOMO:\n{fomo_url}\n\n"
-            "📊 MARKET SNAPSHOT\n\n"
-            f"Age: {int(age)} seconds\n"
-            f"Liquidity: {fmt_usd(liq)}\n\n"
-            f"5m buys/sells: {buys}/{sells} (ratio {ratio:.2f})\n"
-            f"5m volume: {fmt_usd(volume)}\n\n"
-            f"Price: ${price}\n\n"
-            f"{rugcheck_text.replace(chr(10), chr(10)*2)}\n\n"
-            "🔗 INDEPENDENT CHECKS\n\n"
-            f"GeckoTerminal: {dex_url}\n\n"
-            f"RugCheck: {rug_url}\n\n"
-            f"Solscan: {solscan_url}\n\n"
-            "Never connect your wallet to a scanner or share your seed phrase."
-        )
-
-        top_owners = [
-            h["owner"] for h in (check.get("top_holders") or [])[:10]
-            if isinstance(h, dict) and isinstance(h.get("owner"), str)
-        ]
-        candidates.append((score, liq, key, message, mint, creator, pool_address, top_owners, name, symbol, int(age), {"liquidity": liq, "volume": volume, "buys": buys, "sells": sells}, security_snapshot(check)))
-
-    candidates.sort(reverse=True, key=lambda x: (x[0], x[1]))
-    developer_queue = []
-    whale_queue = []
+    # Prioritize promising market snapshots, then check a small batch concurrently.
+    # A slow security lookup must not hold back a different, qualified alert.
+    candidates.sort(key=lambda c: (c["score"], c["metrics"]["liquidity"]), reverse=True)
+    developer_queue, whale_queue = [], []
     developer_enabled = os.environ.get("DEV_TELEGRAM_ENABLED", "").lower() == "true"
     selected_wallets = set()
-    for _, liq, key, message, mint, creator, pool_address, top_owners, name, symbol, age, metrics, security in candidates[:MAX_ALERTS_PER_RUN]:
-        send_telegram(message)
-        sent.add(key)
-        if not developer_enabled:
-            continue
-        history_selected = bool(creator and (
-            creator in selected_wallets or len(selected_wallets) < MAX_DEVELOPER_WALLETS
-        ))
-        if history_selected:
-            selected_wallets.add(creator)
-        developer_queue.append({"mint": mint, "pool": pool_address, "creator": creator,
-                                "name": name, "symbol": symbol, "pool_age_seconds": age,
-                                "history_selected": history_selected, "metrics": metrics,
-                                "security": security})
-        if len(whale_queue) < MAX_WHALE_POOLS:
-            whale_queue.append({"mint": mint, "pool": pool_address, "liquidity": liq,
-                                "creator": creator, "top_owners": top_owners})
+    delivered, rejected = 0, 0
+    checked_keys = set()
+    unique_candidates = []
+    for candidate in candidates:
+        if candidate["key"] not in checked_keys:
+            checked_keys.add(candidate["key"])
+            unique_candidates.append(candidate)
+    candidates = unique_candidates
+
+    with ThreadPoolExecutor(max_workers=RUGCHECK_WORKERS) as executor:
+        for offset in range(0, len(candidates), RUGCHECK_WORKERS):
+            if delivered >= MAX_ALERTS_PER_RUN:
+                break
+            batch = candidates[offset:offset + RUGCHECK_WORKERS]
+            futures = {executor.submit(rugcheck_report, c["mint"]): c for c in batch}
+            for future in as_completed(futures):
+                if delivered >= MAX_ALERTS_PER_RUN:
+                    break
+                c = futures[future]
+                mint, key = c["mint"], c["key"]
+                try:
+                    check = future.result()
+                except Exception as exc:
+                    print(f"Security lookup failed for {mint}: {type(exc).__name__}")
+                    continue
+                security = security_snapshot(check)
+                metrics = c["metrics"]
+                rating = score_potential(metrics, security)
+                potential = rating["score"]
+                # 90% is all market/security fields; sampled trade flow is enriched later.
+                if (potential is None or potential < MIN_PROFIT_POTENTIAL
+                        or rating["coverage"] < MIN_POTENTIAL_COVERAGE or rating["flags"]):
+                    rejected += 1
+                    print(f"Filtered {mint}: potential={potential}, coverage={rating['coverage']}%, flags={rating['flags']}")
+                    continue
+                alert_age = int((datetime.now(timezone.utc) - c["created_dt"]).total_seconds())
+                if alert_age > MAX_AGE_SECONDS:
+                    rejected += 1
+                    print(f"Filtered {mint}: pool too old by alert time ({alert_age}s)")
+                    continue
+                name, symbol, pool_address = c["name"], c["symbol"], c["pool_address"]
+                liq, volume, buys, sells = (metrics[k] for k in ("liquidity", "volume", "buys", "sells"))
+                rugcheck_text = format_rugcheck(mint, check)
+                creator = check.get("creator")
+                if not isinstance(creator, str) or not creator.strip():
+                    creator = None
+                message = (
+                    "🔎 SOLANA NEW-POOL WATCHLIST\n"
+                    "NOT a buy signal — manual checks required\n\n"
+                    f"Token: {name} ({symbol})\n\n"
+                    f"CA: {mint}\n\n"
+                    f"⭐ EARLY TOKEN SCORE: {c['score']}/100\n"
+                    f"📊 PROFIT POTENTIAL: {potential:.1f}/10 (minimum {MIN_PROFIT_POTENTIAL:g})\n"
+                    f"Input coverage: {rating['coverage']}% — not a win probability.\n"
+                    "Unbacktested market/security heuristic; trade-flow and wallet checks follow separately.\n\n"
+                    f"🚀 OPEN IN FOMO:\n{fomo_link(mint)}\n\n"
+                    "📊 MARKET SNAPSHOT\n\n"
+                    f"Pool age at discovery: {c['age']}s | At alert: {alert_age}s\n"
+                    f"Liquidity: {fmt_usd(liq)}\n\n"
+                    f"5m buys/sells: {buys}/{sells} (ratio {buys/max(sells, 1):.2f})\n\n"
+                    f"5m volume: {fmt_usd(volume)}\n\n"
+                    f"Price: ${c['price']}\n\n"
+                    f"{rugcheck_text.replace(chr(10), chr(10)*2)}\n\n"
+                    "🔗 INDEPENDENT CHECKS\n\n"
+                    f"GeckoTerminal: https://www.geckoterminal.com/solana/pools/{pool_address}\n\n"
+                    f"RugCheck: https://rugcheck.xyz/tokens/{mint}\n\n"
+                    f"Solscan: https://solscan.io/token/{mint}\n\n"
+                    "Never connect your wallet to a scanner or share your seed phrase."
+                )
+                send_telegram(message)
+                sent.add(key)
+                save_state(sent)
+                delivered += 1
+                if not developer_enabled:
+                    continue
+                history_selected = bool(creator and (
+                    creator in selected_wallets or len(selected_wallets) < MAX_DEVELOPER_WALLETS
+                ))
+                if history_selected:
+                    selected_wallets.add(creator)
+                developer_queue.append({"mint": mint, "pool": pool_address, "creator": creator,
+                                        "name": name, "symbol": symbol, "pool_age_seconds": c["age"],
+                                        "history_selected": history_selected, "metrics": metrics,
+                                        "security": security})
+                if len(whale_queue) < MAX_WHALE_POOLS:
+                    top_owners = [h["owner"] for h in (check.get("top_holders") or [])[:10]
+                                  if isinstance(h, dict) and isinstance(h.get("owner"), str)]
+                    whale_queue.append({"mint": mint, "pool": pool_address, "liquidity": liq,
+                                        "creator": creator, "top_owners": top_owners})
 
     save_state(sent)
-    # All primary alerts and their state are saved before the separate RPC step.
     if developer_queue:
         DEVELOPER_QUEUE.write_text(json.dumps(developer_queue))
     if whale_queue:
         whale_queue_path().write_text(json.dumps(whale_queue))
-    
-    print(f"Scanned {len(pools)} newest pools; sent {min(len(candidates), MAX_ALERTS_PER_RUN)} watchlist alert(s).")
+    print(f"Scanned {len(pools)} newest pools; filtered {rejected}; sent {delivered} watchlist alert(s).")
 
 if __name__ == "__main__":
 
