@@ -139,9 +139,13 @@ def get_creator_history(wallet):
                 if isinstance(mint, str):
                     mint_addresses.add(mint)
 
+                    info = parsed.get("info") or {}
+
                     mint_details.append({
                         "mint_address": mint,
-                        "creator_wallet": wallet,
+                        "wallet_checked": wallet,
+                        "mint_authority": info.get("mintAuthority"),
+                        "freeze_authority": info.get("freezeAuthority"),
                         "transaction_signature": signature,
                         "date": date
                     })
