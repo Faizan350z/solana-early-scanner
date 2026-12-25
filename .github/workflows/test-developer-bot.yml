@@ -1,0 +1,24 @@
+name: Test Separate Developer Telegram Bot
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/test-developer-bot.yml"
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Send dedicated developer bot test message
+        env:
+          DEV_TELEGRAM_BOT_TOKEN: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN }}
+          DEV_TELEGRAM_CHAT_ID: ${{ secrets.DEV_TELEGRAM_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          DEV_TELEGRAM_ENABLED: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN != '' && secrets.DEV_TELEGRAM_BOT_TOKEN != secrets.TELEGRAM_BOT_TOKEN && (secrets.DEV_TELEGRAM_CHAT_ID != '' || secrets.TELEGRAM_CHAT_ID != '') }}
+        run: python developer_followup.py --test
