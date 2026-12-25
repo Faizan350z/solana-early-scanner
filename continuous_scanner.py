@@ -15,8 +15,14 @@ MAX_PENDING_ENRICHMENTS = 4
 
 def configure_env(source):
     env = dict(source)
-    if not env.get("TELEGRAM_BOT_TOKEN", "").strip() or not env.get("TELEGRAM_CHAT_ID", "").strip():
-        raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the host environment.")
+    required = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+    problems = [
+        f"{name} ({'missing' if name not in env else 'empty'})"
+        for name in required if not env.get(name, "").strip()
+    ]
+    if problems:
+        raise ValueError("Runtime variables not available: " + ", ".join(problems)
+                         + ". Set them in the service runtime environment.")
     dev_token = env.get("DEV_TELEGRAM_BOT_TOKEN", "").strip()
     if not env.get("DEV_TELEGRAM_CHAT_ID", "").strip():
         env["DEV_TELEGRAM_CHAT_ID"] = env["TELEGRAM_CHAT_ID"]
