@@ -124,10 +124,13 @@ class IntegrationTests(unittest.TestCase):
         weak = pool("weak", 1)
         weak["attributes"].update({"reserve_in_usd": 5000, "volume_usd": {"m5": 250},
                                    "transactions": {"m5": {"buys": 5, "sells": 4}}})
-        all_pools = [qualified, weak, pool("unknown", 2), pool("danger", 3)]
+        below = pool("below", 4)
+        below["attributes"].update(weak["attributes"])
+        all_pools = [qualified, weak, pool("unknown", 2), pool("danger", 3), below]
         reports = {"qualified": safe_report(), "weak": safe_report(),
                    "unknown": {"available": False},
-                   "danger": dict(safe_report(), freeze_authority="active")}
+                   "danger": dict(safe_report(), freeze_authority="active"),
+                   "below": dict(safe_report(), top10_holder_pct=60, lp_locked_pct=70)}
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(scanner, "STATE", Path(tmp)/"state.json"), \
                  patch.object(scanner, "DEVELOPER_QUEUE", Path(tmp)/"queue.json"), \
@@ -135,12 +138,12 @@ class IntegrationTests(unittest.TestCase):
                  patch.object(scanner, "rugcheck_report", side_effect=reports.get), \
                  patch.object(scanner, "send_telegram") as send:
                 scanner.main()
-                send.assert_called_once()
-                message = send.call_args.args[0]
-                self.assertIn("CA: qualified", message)
-                self.assertIn("PROFIT POTENTIAL", message)
-                self.assertIn("not a win probability", message)
-                self.assertEqual(json.loads(scanner.STATE.read_text())["sent"], ["qualified:solana_pool0"])
+                self.assertEqual(send.call_count, 2)
+                messages = [call.args[0] for call in send.call_args_list]
+                self.assertTrue(any("CA: qualified" in m for m in messages))
+                self.assertTrue(any("CA: weak" in m and "5.6/10 (minimum 5)" in m for m in messages))
+                self.assertTrue(all("PROFIT POTENTIAL" in m and "not a win probability" in m for m in messages))
+                self.assertEqual(set(json.loads(scanner.STATE.read_text())["sent"]), {"qualified:solana_pool0", "weak:solana_pool1"})
 
     def test_fast_candidate_alert_not_blocked_by_slow_lookup(self):
         sent_fast = Event()
