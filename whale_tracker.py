@@ -133,8 +133,6 @@ def format_report(mint, pool, result):
             f"Largest buy/sell: {money(r['largest_buy'])} / {money(r['largest_sell'])}",
             f"Known unique buy/sell senders: {r['unique_buyers']} / {r['unique_sellers']}",
             f"Senders with 2+ distinct buy transactions: {r['repeated_buyers']}",
-            ("Creator-address buy/sell volume: " + money(r['creator_buy_usd']) + " / " +
-             money(r['creator_sell_usd'])) if r['creator_known'] else "Creator address: unknown",
             (f"Matches to {r['top_owners_known']} reported top-holder owners: buys "
              + money(r['owner_buy_usd']) + ", sells " + money(r['owner_sell_usd']))
             if r['top_owners_known'] else "Top-holder owner matches: unavailable",
@@ -149,6 +147,28 @@ def format_report(mint, pool, result):
     lines.extend(["Large trades do not prove whale wealth or profitable smart money.",
                   "Single-pool sample, not complete wallet or insider history. Not a buy signal."])
     return "\n".join(lines)
+
+
+def record_creator_market(item, result):
+    # Share creator-specific market observations with the developer step;
+    # never include them in the scanner's Telegram report.
+    if not result or not result["rows_checked"] or not result["creator_known"]:
+        return
+    path = scanner.DEVELOPER_QUEUE
+    if not path.exists():
+        return
+    queue = json.loads(path.read_text())
+    changed = False
+    for record in queue:
+        if record["mint"] == item["mint"] and record["creator"] == item.get("creator"):
+            record["creator_market"] = {"buy_usd": result["creator_buy_usd"],
+                                        "sell_usd": result["creator_sell_usd"],
+                                        "rows_checked": result["rows_checked"]}
+            changed = True
+    if changed:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(queue))
+        tmp.replace(path)
 
 
 def main():
@@ -172,6 +192,10 @@ def main():
                 print(f"Trade API HTTP {exc.code}; unavailable.")
             except Exception as exc:
                 print(f"Trade lookup unavailable: {type(exc).__name__}")
+        try:
+            record_creator_market(item, result)
+        except Exception as exc:
+            print(f"Creator market handoff unavailable: {type(exc).__name__}")
         try:
             scanner.send_telegram(format_report(item["mint"], item["pool"], result))
         except Exception as exc:

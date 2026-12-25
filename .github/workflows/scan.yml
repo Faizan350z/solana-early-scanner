@@ -74,16 +74,6 @@ jobs:
           path: scanner_state.json
           key: scanner-state-${{ github.run_id }}
 
-      - name: Developer history follow-ups
-        if: ${{ success() && inputs.rugcheck_test_mode != true && inputs.developer_test_mode != true }}
-        timeout-minutes: 1
-        continue-on-error: true
-        env:
-          DEV_TELEGRAM_BOT_TOKEN: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN }}
-          DEV_TELEGRAM_CHAT_ID: ${{ secrets.DEV_TELEGRAM_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
-          DEV_TELEGRAM_ENABLED: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN != '' && secrets.DEV_TELEGRAM_BOT_TOKEN != secrets.TELEGRAM_BOT_TOKEN && (secrets.DEV_TELEGRAM_CHAT_ID != '' || secrets.TELEGRAM_CHAT_ID != '') }}
-        run: python developer_followup.py
-
       - name: Large-trade activity follow-ups
         if: ${{ success() && inputs.rugcheck_test_mode != true && inputs.developer_test_mode != true }}
         timeout-minutes: 1
@@ -93,3 +83,13 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SMART_MONEY_WALLETS: ${{ vars.SMART_MONEY_WALLETS }}
         run: python whale_tracker.py
+
+      - name: Dedicated developer bot — coin and history follow-ups
+        if: ${{ success() && inputs.rugcheck_test_mode != true && inputs.developer_test_mode != true }}
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          DEV_TELEGRAM_BOT_TOKEN: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN }}
+          DEV_TELEGRAM_CHAT_ID: ${{ secrets.DEV_TELEGRAM_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          DEV_TELEGRAM_ENABLED: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN != '' && secrets.DEV_TELEGRAM_BOT_TOKEN != secrets.TELEGRAM_BOT_TOKEN && (secrets.DEV_TELEGRAM_CHAT_ID != '' || secrets.TELEGRAM_CHAT_ID != '') }}
+        run: python developer_followup.py

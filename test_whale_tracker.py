@@ -44,6 +44,8 @@ class WhaleTests(unittest.TestCase):
         self.assertEqual(r["watch_buy_usd"], 100)
         self.assertEqual(r["without_sender"], 1)
         self.assertIn("Large buys/sells: 2 / 1", whale.format_report(MINT, POOL, r))
+        self.assertNotIn("Creator-address", whale.format_report(MINT, POOL, r))
+        self.assertNotIn("Creator address", whale.format_report(MINT, POOL, r))
 
     def test_liquidity_relative_threshold_and_same_tx_not_repeated(self):
         rows = [trade("x", 1000, WATCH, tx="same"), trade("y", 999, WATCH, tx="same")]
@@ -64,6 +66,17 @@ class WhaleTests(unittest.TestCase):
         self.assertEqual(r["flagged"], 1)
         self.assertIn("activity unknown", whale.format_report(MINT, POOL, r))
         self.assertIn("unavailable", whale.format_report(MINT, POOL, None))
+
+    def test_creator_market_is_handed_off_to_dev_queue_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dev.json"
+            path.write_text(json.dumps([{"mint": MINT, "creator": CREATOR}]))
+            r = whale.summarize([trade("a", 900, CREATOR)], MINT, 10000, CREATOR, now=NOW)
+            with patch.object(scanner, "DEVELOPER_QUEUE", path):
+                whale.record_creator_market({"mint": MINT, "creator": CREATOR}, r)
+            self.assertEqual(json.loads(path.read_text())[0]["creator_market"],
+                             {"buy_usd": 900.0, "sell_usd": 0.0, "rows_checked": 1})
+            self.assertNotIn("Creator", whale.format_report(MINT, POOL, r))
 
     def test_rate_limit_stops_second_request_and_no_developer_token_used(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,17 +1,29 @@
 """Best-effort creator history after all primary alerts have been sent."""
 from dev_tracker import get_creator_history
-from scanner import DEVELOPER_QUEUE, MAX_DEVELOPER_WALLETS, send_telegram as telegram_transport
+from scanner import DEVELOPER_QUEUE, MAX_DEVELOPER_WALLETS, fomo_link, fmt_usd, send_telegram as telegram_transport
 import json
 import os
+import re
 import sys
 
 SAMPLE_LIMIT = 5
 RPC_TIMEOUT = 3
 
 
-def format_followup(mint, creator, history):
-    lines = ["👤 DEVELOPER HISTORY FOLLOW-UP", f"CA: {mint}",
-             f"Creator (RugCheck): {creator}", f"https://solscan.io/account/{creator}"]
+def clean_label(value, fallback, limit):
+    return " ".join(str(value or fallback).split())[:limit]
+
+
+def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_seconds=None, market=None):
+    lines = ["👤 DEVELOPER HISTORY — NEWLY DETECTED POOL",
+             f"Token: {clean_label(name, 'Unknown', 80)} ({clean_label(symbol, '?', 20)})",
+             f"CA: {mint}", f"🚀 OPEN IN FOMO: {fomo_link(mint)}"]
+    if isinstance(pool_age_seconds, int) and pool_age_seconds >= 0:
+        lines.append(f"Pool age at discovery: {pool_age_seconds}s (not necessarily token age)")
+    lines.extend([f"Creator (RugCheck): {creator}", f"https://solscan.io/account/{creator}"])
+    if isinstance(market, dict) and market.get("rows_checked"):
+        lines.append(f"Creator-address 5m pool trades: buys {fmt_usd(market.get('buy_usd'))}, "
+                     f"sells {fmt_usd(market.get('sell_usd'))} ({market['rows_checked']} sampled trade rows)")
     if history is None:
         lines.append("History unavailable — RPC error or missing data.")
     else:
@@ -37,6 +49,27 @@ def format_followup(mint, creator, history):
                 "Other mints found — review their history." if related
                 else "No other mint initializations observed in this sample.",
             ])
+            if related:
+                lines.append("Other mint addresses observed (mint initialization, not confirmed launch):")
+                shown = set()
+                # RPC history is newest-first; keep the report bounded.
+                for detail in details:
+                    other = detail["mint_address"]
+                    if (other not in related or other in shown or
+                        not isinstance(other, str) or
+                        not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", other)):
+                        continue
+                    if len(shown) >= 3:
+                        break
+                    shown.add(other)
+                    date = clean_label(detail.get("date"), "Unknown", 40)
+                    matched = detail.get("mint_authority_matches_wallet")
+                    relation = "initial mint authority matched" if matched is True else "authority match not established"
+                    lines.extend([f"• {other} | {date} | {relation}",
+                                  f"FOMO: {fomo_link(other)}"])
+                if len(related) > len(shown):
+                    lines.append(f"Additional mint observations not listed: {len(related) - len(shown)}")
+                lines.append("FOMO may not list an untraded mint; ownership and launch status not established.")
         else:
             lines.append("No transaction details checked; activity unknown.")
     lines.extend(["This is not full wallet history or proof of ownership, rug pulls or safety.",
@@ -86,7 +119,10 @@ def main():
                 print(f"Developer history unavailable: {type(exc).__name__}")
                 histories[creator] = None
         try:
-            send_telegram(format_followup(mint, creator, histories[creator]))
+            send_telegram(format_followup(mint, creator, histories[creator],
+                                          name=item.get("name"), symbol=item.get("symbol"),
+                                          pool_age_seconds=item.get("pool_age_seconds"),
+                                          market=item.get("creator_market")))
             delivered.add((mint, creator))
         except Exception as exc:
             print(f"Developer follow-up delivery failed: {type(exc).__name__}")

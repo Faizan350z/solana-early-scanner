@@ -59,7 +59,8 @@ class IntegrationTests(unittest.TestCase):
                  patch.object(scanner, "send_telegram") as send:
                 scanner.main()
                 send.assert_called_once()
-                self.assertIn("Separate developer bot not configured", send.call_args.args[0])
+                self.assertNotIn("DEVELOPER:", send.call_args.args[0])
+                self.assertNotIn("Creator (RugCheck)", send.call_args.args[0])
                 self.assertFalse(queue.exists())
                 self.assertTrue(state.exists())
 
@@ -79,7 +80,7 @@ class IntegrationTests(unittest.TestCase):
                 return None
             with patch.object(scanner, "STATE", state), patch.object(scanner, "DEVELOPER_QUEUE", queue), \
                  patch.object(followup, "DEVELOPER_QUEUE", queue), \
-                 patch.object(scanner, "get_json", return_value={"data": pools}), \
+                 patch.object(scanner, "get_json", return_value={"data": pools, "included": [{"id": "solana_mint1", "attributes": {"name": "Test Coin", "symbol": "TEST"}}]}), \
                  patch.object(scanner, "rugcheck_report", side_effect=lambda m: {"available": True, "creator": creators[m]} ) as rug, \
                  patch.object(scanner, "send_telegram", side_effect=events.append), \
                  patch.object(followup, "send_telegram", side_effect=events.append), \
@@ -90,8 +91,7 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(rug.call_count, 5)
                 self.assertEqual(len(events), 5)
                 self.assertTrue(all("fomo.family/coin?address=" in e and "RUGCHECK SECURITY CHECK" in e for e in events))
-                self.assertIn("per-run limit", events[2])
-                self.assertIn("Creator unknown", events[4])
+                self.assertTrue(all("DEVELOPER:" not in e and "Creator (RugCheck)" not in e and "Creator unknown" not in e for e in events))
                 self.assertEqual(len(json.loads(queue.read_text())), 3)
                 self.assertEqual(len(json.loads(scanner.whale_queue_path().read_text())), 2)
                 self.assertIn("Large-trade follow-up skipped", events[2])
@@ -99,6 +99,9 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(lookup.call_count, 2)
                 self.assertEqual(len(events), 8)
                 self.assertTrue(all("History unavailable" in e for e in events[5:]))
+                self.assertIn("Token: Test Coin (TEST)", events[5])
+                self.assertIn("fomo.family/coin?address=mint1", events[5])
+                self.assertIn("Pool age at discovery", events[5])
                 scanner.main()
                 self.assertFalse(queue.exists())
                 self.assertFalse(scanner.whale_queue_path().exists())
@@ -141,6 +144,22 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("Other distinct mint initializations observed: 1", message)
         self.assertIn("initial mint authority matched creator: 1", message)
         self.assertIn("Token-2022 mints: 1", message)
+
+    def test_other_observed_mint_gets_fomo_link_without_claiming_launch(self):
+        other = "A" * 32
+        result = {"transactions_checked": 1, "transactions_found": 1,
+                  "failed_transactions": 0, "history_complete": True, "rate_limited": False,
+                  "mint_details": [{"mint_address": other, "mint_authority_matches_wallet": True,
+                                    "token_program": "TOKEN_2022", "date": "2026-12-25T12:00:00+00:00"}]}
+        text = followup.format_followup("current", "wallet", result, name="Current Coin",
+                                       symbol="CC", pool_age_seconds=71,
+                                       market={"buy_usd": 900, "sell_usd": 0, "rows_checked": 1})
+        self.assertIn("Current Coin (CC)", text)
+        self.assertIn("Creator-address 5m pool trades: buys $900", text)
+        self.assertIn("fomo.family/coin?address=current", text)
+        self.assertIn("fomo.family/coin?address=" + other, text)
+        self.assertIn("not confirmed launch", text)
+        self.assertIn("initial mint authority matched", text)
 
     def test_empty_history_and_failed_lookup_are_not_safety_clearance(self):
         with patch.object(dev_tracker, "rpc_call", return_value=[]):

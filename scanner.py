@@ -303,6 +303,10 @@ def dexscreener_pair(token_address, pool_id):
 
     return matching[0]
 
+def fomo_link(mint):
+    return f"https://fomo.family/coin?address={mint}&chainId=1399811149&r=FaizanDxb&source=share_link"
+
+
 def fmt_usd(value):
     try:
         return f"${float(value):,.0f}"
@@ -418,7 +422,7 @@ def main():
 
         rug_url = f"https://rugcheck.xyz/tokens/{mint}"
         solscan_url = f"https://solscan.io/token/{mint}"
-        fomo_url = f"https://fomo.family/coin?address={mint}&chainId=1399811149&r=FaizanDxb&source=share_link"
+        fomo_url = fomo_link(mint)
 
         check = rugcheck_report(mint)
         rugcheck_text = format_rugcheck(mint, check)
@@ -441,7 +445,7 @@ def main():
             f"{rugcheck_text}\n\n"
             "Before considering a trade, independently check:\n"
             "• RugCheck: mint/freeze authority, risks, holder concentration\n"
-            "• LP liquidity lock/burn and creator allocation\n"
+            "• LP liquidity lock/burn\n"
             "• Top holders and linked/funded wallets\n"
             "• Whether volume/buyers look organic\n\n"
             f"GeckoTerminal: {dex_url}\n"
@@ -454,32 +458,29 @@ def main():
             h["owner"] for h in (check.get("top_holders") or [])[:10]
             if isinstance(h, dict) and isinstance(h.get("owner"), str)
         ]
-        candidates.append((score, liq, key, message, mint, creator, pool_address, top_owners))
+        candidates.append((score, liq, key, message, mint, creator, pool_address, top_owners, name, symbol, int(age)))
 
     candidates.sort(reverse=True, key=lambda x: (x[0], x[1]))
     developer_queue = []
     whale_queue = []
     developer_enabled = os.environ.get("DEV_TELEGRAM_ENABLED", "").lower() == "true"
     selected_wallets = set()
-    for _, liq, key, message, mint, creator, pool_address, top_owners in candidates[:MAX_ALERTS_PER_RUN]:
-        if not creator:
-            status = "Creator unknown — developer history not checked."
-        elif not developer_enabled:
-            status = f"Creator (RugCheck): {creator}\nSeparate developer bot not configured — history not checked."
-        elif creator in selected_wallets or len(selected_wallets) < MAX_DEVELOPER_WALLETS:
-            status = f"Creator (RugCheck): {creator}\nLimited history follow-up queued for the separate developer bot."
-            selected_wallets.add(creator)
-        else:
-            status = f"Creator (RugCheck): {creator}\nDeveloper history not checked — per-run limit."
+    for _, liq, key, message, mint, creator, pool_address, top_owners, name, symbol, age in candidates[:MAX_ALERTS_PER_RUN]:
         whale_status = ("Large-trade follow-up queued." if len(whale_queue) < MAX_WHALE_POOLS
                         else "Large-trade follow-up skipped — per-run limit.")
-        send_telegram(f"{message}\n\n👤 DEVELOPER: {status}\n🐋 {whale_status}")
+        send_telegram(f"{message}\n\n🐋 {whale_status}")
         if len(whale_queue) < MAX_WHALE_POOLS:
             whale_queue.append({"mint": mint, "pool": pool_address, "liquidity": liq,
                                 "creator": creator, "top_owners": top_owners})
         sent.add(key)
-        if creator in selected_wallets:
-            developer_queue.append({"mint": mint, "creator": creator})
+        if developer_enabled and creator and (
+            creator in selected_wallets or len(selected_wallets) < MAX_DEVELOPER_WALLETS
+        ):
+            selected_wallets.add(creator)
+            developer_queue.append({"mint": mint, "creator": creator, "name": name,
+                                    "symbol": symbol, "pool_age_seconds": age})
+        else:
+            print(f"Developer follow-up not queued for {mint}: disabled, creator unknown, or wallet cap.")
 
     save_state(sent)
     # All primary alerts and their state are saved before the separate RPC step.
