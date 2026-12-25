@@ -52,6 +52,7 @@ def get_creator_history(wallet):
 
     transactions = []
     mint_addresses = set()
+    mint_details = []
     failed_transactions = 0
     checked_transactions = 0
     rate_limited = False
