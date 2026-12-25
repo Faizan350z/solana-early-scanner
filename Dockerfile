@@ -1,0 +1,14 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN groupadd --system --gid 10001 scanner \
+    && useradd --system --uid 10001 --gid scanner --home-dir /data scanner \
+    && mkdir -p /app /data \
+    && chown scanner:scanner /data
+
+WORKDIR /app
+COPY scanner.py profit_potential.py dev_tracker.py developer_followup.py whale_tracker.py smart_money.py continuous_scanner.py /app/
+
+USER scanner
+WORKDIR /data
+CMD ["python", "/app/continuous_scanner.py", "--interval", "30"]
