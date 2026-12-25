@@ -1,0 +1,25 @@
+name: Test Real Token-2022 Mint
+
+on:
+  push:
+    branches:
+      - test/token-2022-real-transaction
+    paths:
+      - "test_token_2022.py"
+      - ".github/workflows/test-token-2022.yml"
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test real Token-2022 mint transaction
+        run: python test_token_2022.py
