@@ -1,0 +1,26 @@
+name: Verify Helius smart-money history
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, smart-money-validation]
+    paths:
+      - smart_money.py
+      - test_smart_money.py
+      - ".github/workflows/test-smart-money.yml"
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run offline tests
+        run: python -m unittest test_developer_integration test_whale_tracker test_profit_potential test_smart_money -v
+      - name: Verify Helius free-plan history endpoint
+        env:
+          HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
+        run: python smart_money.py
