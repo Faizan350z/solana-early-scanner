@@ -160,6 +160,8 @@ def get_creator_history(wallet):
             if not isinstance(parsed, dict):
                 continue
 
+            program_id = instruction.get("programId")
+            
             if parsed.get("type") in (
                 "initializeMint",
                 "initializeMint2"
@@ -173,7 +175,14 @@ def get_creator_history(wallet):
 
                     mint_details.append({
                         "mint_address": mint,
-                        "program_id": instruction.get("programId"),
+                        "program_id": program_id,
+                        "token_program": (
+                            "TOKEN_2022"
+                            if program_id == "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+                            else "TOKEN"
+                            if program_id == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+                            else "OTHER"
+                        ),
                         "wallet_checked": wallet,
                         "mint_authority": info.get("mintAuthority"),
                         "freeze_authority": info.get("freezeAuthority"),
