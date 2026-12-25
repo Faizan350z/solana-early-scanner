@@ -77,6 +77,7 @@ class WhaleTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text())[0]["creator_market"],
                              {"buy_usd": 900.0, "sell_usd": 0.0, "rows_checked": 1})
             self.assertNotIn("Creator", whale.format_report(MINT, POOL, r))
+            self.assertEqual(json.loads(path.read_text())[0]["trade_sample"]["rows_checked"], 1)
 
     def test_rate_limit_stops_second_request_and_no_developer_token_used(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,9 +88,7 @@ class WhaleTests(unittest.TestCase):
                  patch.object(scanner, "send_telegram") as send:
                 whale.main()
                 self.assertEqual(fetch.call_count, 1)
-                self.assertEqual(send.call_count, 2)
-                self.assertTrue(all(not call.kwargs for call in send.call_args_list))
-                self.assertTrue(all("unknown" in call.args[0] for call in send.call_args_list))
+                send.assert_not_called()
 
 
 def live_check():

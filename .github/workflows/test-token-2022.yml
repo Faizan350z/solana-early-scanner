@@ -6,6 +6,8 @@ on:
       - "test_token_2022.py"
       - "test_developer_integration.py"
       - "scanner.py"
+      - "profit_potential.py"
+      - "test_profit_potential.py"
       - "whale_tracker.py"
       - "test_whale_tracker.py"
       - "dev_tracker.py"
@@ -27,7 +29,7 @@ jobs:
           python-version: "3.12"
 
       - name: Test scanner and developer integration (offline)
-        run: python -m unittest -v test_developer_integration test_whale_tracker
+        run: python -m unittest -v test_developer_integration test_whale_tracker test_profit_potential
 
       - name: Test real Token-2022 mint transaction
         run: python test_token_2022.py

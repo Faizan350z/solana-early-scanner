@@ -74,13 +74,11 @@ jobs:
           path: scanner_state.json
           key: scanner-state-${{ github.run_id }}
 
-      - name: Large-trade activity follow-ups
+      - name: Silent large-trade enrichment
         if: ${{ success() && inputs.rugcheck_test_mode != true && inputs.developer_test_mode != true }}
         timeout-minutes: 1
         continue-on-error: true
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SMART_MONEY_WALLETS: ${{ vars.SMART_MONEY_WALLETS }}
         run: python whale_tracker.py
 

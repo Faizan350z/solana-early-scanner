@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import time
+from profit_potential import holder_pct, security_snapshot
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -96,11 +97,8 @@ def rugcheck_report(mint):
             "freeze_authority": token.get("freezeAuthority"),
             "risks": report.get("risks") or [],
             "top_holders": report.get("topHolders") or [],
-            "top10_holder_pct": sum(
-                float(holder.get("pct") or 0)
-                for holder in (report.get("topHolders") or [])[:10]
-                if isinstance(holder, dict)
-            ),
+            "top10_holder_pct": holder_pct(report.get("topHolders")),
+            "risks_known": isinstance(report.get("risks"), list),
             "insider_networks": report.get("insiderNetworks") or [],
             "graph_insiders_detected": report.get("graphInsidersDetected"),
             "creator_tokens": report.get("creatorTokens"),
@@ -221,8 +219,10 @@ def format_rugcheck(mint, check=None):
                     has_warning = True
 
                 lines.append(f"• {name} ({level})")
-    else:
+    elif check.get("risks_known"):
         lines.append("No risk flags returned by RugCheck.")
+    else:
+        lines.append("Risk flags: UNKNOWN")
 
     # Conservative classification
     high_risk = (
@@ -237,6 +237,7 @@ def format_rugcheck(mint, check=None):
     all_checks_available = (
         mint_known
         and freeze_known
+        and check.get("risks_known")
         and insider_count is not None
         and top10 is not None
         and lp_locked is not None
@@ -433,23 +434,20 @@ def main():
         message = (
             "🔎 SOLANA NEW-POOL WATCHLIST\n"
             "NOT a buy signal — manual checks required\n\n"
-            f"Token: {name} ({symbol})\n"
-            f"CA: {mint}\n"
-            f"⭐ EARLY TOKEN SCORE: {score}/100\n"
+            f"Token: {name} ({symbol})\n\n"
+            f"CA: {mint}\n\n"
+            f"⭐ EARLY TOKEN SCORE: {score}/100\n\n"
             f"🚀 OPEN IN FOMO:\n{fomo_url}\n\n"
+            "📊 MARKET SNAPSHOT\n\n"
             f"Age: {int(age)} seconds\n"
-            f"Liquidity: {fmt_usd(liq)}\n"
+            f"Liquidity: {fmt_usd(liq)}\n\n"
             f"5m buys/sells: {buys}/{sells} (ratio {ratio:.2f})\n"
-            f"5m volume: {fmt_usd(volume)}\n"
+            f"5m volume: {fmt_usd(volume)}\n\n"
             f"Price: ${price}\n\n"
-            f"{rugcheck_text}\n\n"
-            "Before considering a trade, independently check:\n"
-            "• RugCheck: mint/freeze authority, risks, holder concentration\n"
-            "• LP liquidity lock/burn\n"
-            "• Top holders and linked/funded wallets\n"
-            "• Whether volume/buyers look organic\n\n"
-            f"GeckoTerminal: {dex_url}\n"
-            f"RugCheck: {rug_url}\n"
+            f"{rugcheck_text.replace(chr(10), chr(10)*2)}\n\n"
+            "🔗 INDEPENDENT CHECKS\n\n"
+            f"GeckoTerminal: {dex_url}\n\n"
+            f"RugCheck: {rug_url}\n\n"
             f"Solscan: {solscan_url}\n\n"
             "Never connect your wallet to a scanner or share your seed phrase."
         )
@@ -458,29 +456,30 @@ def main():
             h["owner"] for h in (check.get("top_holders") or [])[:10]
             if isinstance(h, dict) and isinstance(h.get("owner"), str)
         ]
-        candidates.append((score, liq, key, message, mint, creator, pool_address, top_owners, name, symbol, int(age)))
+        candidates.append((score, liq, key, message, mint, creator, pool_address, top_owners, name, symbol, int(age), {"liquidity": liq, "volume": volume, "buys": buys, "sells": sells}, security_snapshot(check)))
 
     candidates.sort(reverse=True, key=lambda x: (x[0], x[1]))
     developer_queue = []
     whale_queue = []
     developer_enabled = os.environ.get("DEV_TELEGRAM_ENABLED", "").lower() == "true"
     selected_wallets = set()
-    for _, liq, key, message, mint, creator, pool_address, top_owners, name, symbol, age in candidates[:MAX_ALERTS_PER_RUN]:
-        whale_status = ("Large-trade follow-up queued." if len(whale_queue) < MAX_WHALE_POOLS
-                        else "Large-trade follow-up skipped — per-run limit.")
-        send_telegram(f"{message}\n\n🐋 {whale_status}")
+    for _, liq, key, message, mint, creator, pool_address, top_owners, name, symbol, age, metrics, security in candidates[:MAX_ALERTS_PER_RUN]:
+        send_telegram(message)
+        sent.add(key)
+        if not developer_enabled:
+            continue
+        history_selected = bool(creator and (
+            creator in selected_wallets or len(selected_wallets) < MAX_DEVELOPER_WALLETS
+        ))
+        if history_selected:
+            selected_wallets.add(creator)
+        developer_queue.append({"mint": mint, "pool": pool_address, "creator": creator,
+                                "name": name, "symbol": symbol, "pool_age_seconds": age,
+                                "history_selected": history_selected, "metrics": metrics,
+                                "security": security})
         if len(whale_queue) < MAX_WHALE_POOLS:
             whale_queue.append({"mint": mint, "pool": pool_address, "liquidity": liq,
                                 "creator": creator, "top_owners": top_owners})
-        sent.add(key)
-        if developer_enabled and creator and (
-            creator in selected_wallets or len(selected_wallets) < MAX_DEVELOPER_WALLETS
-        ):
-            selected_wallets.add(creator)
-            developer_queue.append({"mint": mint, "creator": creator, "name": name,
-                                    "symbol": symbol, "pool_age_seconds": age})
-        else:
-            print(f"Developer follow-up not queued for {mint}: disabled, creator unknown, or wallet cap.")
 
     save_state(sent)
     # All primary alerts and their state are saved before the separate RPC step.

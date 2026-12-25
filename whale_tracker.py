@@ -152,7 +152,7 @@ def format_report(mint, pool, result):
 def record_creator_market(item, result):
     # Share creator-specific market observations with the developer step;
     # never include them in the scanner's Telegram report.
-    if not result or not result["rows_checked"] or not result["creator_known"]:
+    if not result or not result["rows_checked"]:
         return
     path = scanner.DEVELOPER_QUEUE
     if not path.exists():
@@ -160,10 +160,12 @@ def record_creator_market(item, result):
     queue = json.loads(path.read_text())
     changed = False
     for record in queue:
-        if record["mint"] == item["mint"] and record["creator"] == item.get("creator"):
-            record["creator_market"] = {"buy_usd": result["creator_buy_usd"],
-                                        "sell_usd": result["creator_sell_usd"],
-                                        "rows_checked": result["rows_checked"]}
+        if record["mint"] == item["mint"] and record.get("pool", item.get("pool")) == item.get("pool"):
+            record["trade_sample"] = result
+            if result["creator_known"] and record.get("creator") == item.get("creator"):
+                record["creator_market"] = {"buy_usd": result["creator_buy_usd"],
+                                            "sell_usd": result["creator_sell_usd"],
+                                            "rows_checked": result["rows_checked"]}
             changed = True
     if changed:
         tmp = path.with_suffix(".tmp")
@@ -196,10 +198,8 @@ def main():
             record_creator_market(item, result)
         except Exception as exc:
             print(f"Creator market handoff unavailable: {type(exc).__name__}")
-        try:
-            scanner.send_telegram(format_report(item["mint"], item["pool"], result))
-        except Exception as exc:
-            print(f"Large-trade follow-up delivery failed: {type(exc).__name__}")
+        # Silent enrichment: the dedicated developer bot sends the combined report.
+        print("Large-trade enrichment complete; no separate Telegram alert.")
 
 
 if __name__ == "__main__":

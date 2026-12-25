@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+from profit_potential import score_potential
 
 SAMPLE_LIMIT = 5
 RPC_TIMEOUT = 3
@@ -14,18 +15,46 @@ def clean_label(value, fallback, limit):
     return " ".join(str(value or fallback).split())[:limit]
 
 
-def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_seconds=None, market=None):
+def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_seconds=None, market=None, metrics=None, security=None, trades=None, history_status=None):
     lines = ["👤 DEVELOPER HISTORY — NEWLY DETECTED POOL",
              f"Token: {clean_label(name, 'Unknown', 80)} ({clean_label(symbol, '?', 20)})",
              f"CA: {mint}", f"🚀 OPEN IN FOMO: {fomo_link(mint)}"]
     if isinstance(pool_age_seconds, int) and pool_age_seconds >= 0:
         lines.append(f"Pool age at discovery: {pool_age_seconds}s (not necessarily token age)")
-    lines.extend([f"Creator (RugCheck): {creator}", f"https://solscan.io/account/{creator}"])
+    rating = score_potential(metrics, security, trades)
+    score = rating["score"]
+    score_text = f"{score:.1f}/10" if score is not None else "UNRATED"
+    if rating["coverage"] < 70:
+        score_text += " — limited evidence"
+    lines.extend(["📊 SHORT-TERM PROFIT POTENTIAL",
+                  f"⭐ Score: {score_text}",
+                  f"Input coverage: {rating['coverage']}% (not confidence or win probability)",
+                  "Unbacktested heuristic — not a forecast of profit, return or safety."])
+    if rating["flags"]:
+        lines.append("⚠️ Risk override: " + "; ".join(rating["flags"]))
+    if rating["missing"]:
+        lines.append("Missing checks: " + ", ".join(rating["missing"]))
+    if trades and trades.get("rows_checked"):
+        lines.extend(["🐋 LARGE-TRADE SAMPLE",
+                      f"Large buys/sells: {trades['large_buys']} / {trades['large_sells']}",
+                      f"Buy/sell volume: {fmt_usd(trades['buy_usd'])} / {fmt_usd(trades['sell_usd'])}",
+                      f"Known unique buy/sell senders: {trades['unique_buyers']} / {trades['unique_sellers']}",
+                      f"Repeated buyers: {trades['repeated_buyers']}",
+                      f"Sampled rows: {trades['rows_checked']}; not full market activity."])
+        if trades.get("watchlist_size"):
+            lines.append(f"Watched-wallet buys/sells: {fmt_usd(trades['watch_buy_usd'])} / {fmt_usd(trades['watch_sell_usd'])}")
+    else:
+        lines.append("🐋 Large-trade sample: unavailable or per-run limit.")
+    lines.append("👤 CREATOR HISTORY")
+    if creator:
+        lines.extend([f"Creator (RugCheck): {creator}", f"https://solscan.io/account/{creator}"])
+    else:
+        lines.append("Creator unknown.")
     if isinstance(market, dict) and market.get("rows_checked"):
         lines.append(f"Creator-address 5m pool trades: buys {fmt_usd(market.get('buy_usd'))}, "
                      f"sells {fmt_usd(market.get('sell_usd'))} ({market['rows_checked']} sampled trade rows)")
     if history is None:
-        lines.append("History unavailable — RPC error or missing data.")
+        lines.append(history_status or "History unavailable — RPC error or missing data.")
     else:
         checked = history["transactions_checked"]
         found = history["transactions_found"]
@@ -74,7 +103,7 @@ def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_
             lines.append("No transaction details checked; activity unknown.")
     lines.extend(["This is not full wallet history or proof of ownership, rug pulls or safety.",
                   "Not a buy signal."])
-    return "\n".join(lines)
+    return "\n\n".join(lines)
 
 
 def developer_credentials():
@@ -106,24 +135,36 @@ def main():
     histories = {}
     delivered = set()
     for item in queue:
-        mint, creator = item["mint"], item["creator"]
-        if (mint, creator) in delivered:
+        mint, creator = item["mint"], item.get("creator")
+        key = (mint, creator, item.get("pool"))
+        if key in delivered:
             continue
-        if creator not in histories:
-            if len(histories) >= MAX_DEVELOPER_WALLETS:
-                continue
-            try:
-                histories[creator] = get_creator_history(
-                    creator, max_transactions=SAMPLE_LIMIT, rpc_timeout=RPC_TIMEOUT)
-            except Exception as exc:
-                print(f"Developer history unavailable: {type(exc).__name__}")
-                histories[creator] = None
+        history_status = None
+        history = None
+        if not creator:
+            history_status = "Creator unknown — wallet history not checked."
+        elif not item.get("history_selected", True):
+            history_status = "Wallet history not checked — per-run wallet limit."
+        else:
+            if creator not in histories:
+                if len(histories) >= MAX_DEVELOPER_WALLETS:
+                    history_status = "Wallet history not checked — per-run wallet limit."
+                else:
+                    try:
+                        histories[creator] = get_creator_history(
+                            creator, max_transactions=SAMPLE_LIMIT, rpc_timeout=RPC_TIMEOUT)
+                    except Exception as exc:
+                        print(f"Developer history unavailable: {type(exc).__name__}")
+                        histories[creator] = None
+            history = histories.get(creator)
         try:
-            send_telegram(format_followup(mint, creator, histories[creator],
+            send_telegram(format_followup(mint, creator, history,
                                           name=item.get("name"), symbol=item.get("symbol"),
                                           pool_age_seconds=item.get("pool_age_seconds"),
-                                          market=item.get("creator_market")))
-            delivered.add((mint, creator))
+                                          market=item.get("creator_market"), metrics=item.get("metrics"),
+                                          security=item.get("security"), trades=item.get("trade_sample"),
+                                          history_status=history_status))
+            delivered.add(key)
         except Exception as exc:
             print(f"Developer follow-up delivery failed: {type(exc).__name__}")
     print(f"Developer follow-ups sent or printed: {len(delivered)}.")
@@ -131,6 +172,6 @@ def main():
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        send_telegram("🧪 DEVELOPER TRACKER TEST\nSeparate developer bot is connected. Not a buy signal.")
+        send_telegram("🧪 DEVELOPER TRACKER TEST\n\nSeparate developer bot is connected. Not a buy signal.")
     else:
         main()
