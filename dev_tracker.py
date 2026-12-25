@@ -57,8 +57,8 @@ def get_creator_history(wallet):
     checked_transactions = 0
     rate_limited = False
 
-    # Start with only 5 detailed transaction requests.
-    for item in signatures[:5]:
+    # Examine up to MAX_TRANSACTIONS detailed transactions.
+    for item in signatures[:MAX_TRANSACTIONS]:
         signature = item.get("signature")
 
         if not signature:
@@ -161,7 +161,7 @@ def get_creator_history(wallet):
         "rate_limited": rate_limited,
         "history_complete": (
             not rate_limited
-            and checked_transactions == min(5, len(signatures))
+            and checked_transactions == min(MAX_TRANSACTIONS, len(signatures))
         )
     }
 
