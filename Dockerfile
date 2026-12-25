@@ -7,8 +7,10 @@ RUN groupadd --system --gid 10001 scanner \
     && chown scanner:scanner /data
 
 WORKDIR /app
-COPY scanner.py profit_potential.py dev_tracker.py developer_followup.py whale_tracker.py smart_money.py continuous_scanner.py /app/
+RUN python -m pip install --no-cache-dir 'psycopg[binary]>=3.2,<4'
+COPY scanner.py profit_potential.py dev_tracker.py developer_followup.py whale_tracker.py smart_money.py continuous_scanner.py paper_tracker.py /app/
 
 USER scanner
 WORKDIR /data
 CMD ["python", "/app/continuous_scanner.py", "--interval", "30"]
+

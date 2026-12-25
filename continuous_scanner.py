@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Event, Thread
+import paper_tracker
 
 ROOT = Path(__file__).resolve().parent
 QUEUE_NAMES = ("developer_queue.json", "whale_queue.json")
@@ -29,6 +31,14 @@ def configure_env(source):
     enabled = bool(dev_token and dev_token != env["TELEGRAM_BOT_TOKEN"].strip())
     env["DEV_TELEGRAM_ENABLED"] = str(enabled).lower()
     env["RUGCHECK_TEST_MODE"] = "false"
+    if paper_tracker.enabled(env):
+        missing = [key for key in ("PAPER_DATABASE_URL", "JUPITER_API_KEY")
+                   if not env.get(key, "").strip()]
+        if not enabled:
+            missing.append("valid separate developer bot credentials")
+        if missing:
+            print("Paper tracker disabled; configuration needed: " + ", ".join(missing), flush=True)
+            env["PAPER_TRACKER_ENABLED"] = "false"
     return env
 
 
@@ -66,6 +76,12 @@ def main():
     print("Continuous scanner started. Do not run scheduled Actions at the same time.", flush=True)
     print("Polling cadence is not an alert-latency guarantee.", flush=True)
     pending = set()
+    paper_stop = Event()
+    paper_thread = None
+    if paper_tracker.enabled(env):
+        paper_thread = Thread(target=paper_tracker.worker_loop,
+                              args=(env, cwd, paper_stop), daemon=True, name="paper-tracker")
+        paper_thread.start()
     with ThreadPoolExecutor(max_workers=1) as worker:
         try:
             while True:
@@ -84,7 +100,12 @@ def main():
                 time.sleep(max(0, interval - (time.monotonic() - started)))
         except KeyboardInterrupt:
             print("Stopping continuous scanner; finishing pending enrichment.", flush=True)
+        finally:
+            paper_stop.set()
+            if paper_thread:
+                paper_thread.join(timeout=5)
 
 
 if __name__ == "__main__":
     main()
+

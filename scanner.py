@@ -506,6 +506,12 @@ def main():
                     "Never connect your wallet to a scanner or share your seed phrase."
                 )
                 send_telegram(message)
+                if os.environ.get("PAPER_TRACKER_ENABLED", "").lower() == "true":
+                    try:
+                        from paper_tracker import record_signal
+                        record_signal(mint, name, pool_address, potential)
+                    except Exception as exc:
+                        print(f"Paper tracker handoff failed: {type(exc).__name__}")
                 sent.add(key)
                 save_state(sent)
                 delivered += 1
