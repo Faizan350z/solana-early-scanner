@@ -38,8 +38,9 @@ def rpc_call(method, params):
     return result.get("result")
 
 
+
 def get_creator_history(wallet):
-    """Retrieve recent transactions for a creator wallet."""
+    """Retrieve recent transactions with conservative rate limiting."""
 
     signatures = rpc_call(
         "getSignaturesForAddress",
@@ -53,8 +54,10 @@ def get_creator_history(wallet):
     mint_addresses = set()
     failed_transactions = 0
     checked_transactions = 0
+    rate_limited = False
 
-    for item in signatures:
+    # Start with only 5 detailed transaction requests.
+    for item in signatures[:5]:
         signature = item.get("signature")
 
         if not signature:
@@ -63,7 +66,7 @@ def get_creator_history(wallet):
         if item.get("err") is not None:
             failed_transactions += 1
 
-        time.sleep(0.25)
+        time.sleep(2)
 
         try:
             tx = rpc_call(
@@ -76,6 +79,14 @@ def get_creator_history(wallet):
                     }
                 ]
             )
+
+        except HTTPError as exc:
+            if exc.code == 429:
+                print("RPC rate limit reached. Stopping safely.")
+                rate_limited = True
+                break
+            print(f"Transaction lookup failed: {exc}")
+            continue
 
         except Exception as exc:
             print(f"Transaction lookup failed: {exc}")
@@ -118,14 +129,11 @@ def get_creator_history(wallet):
             if not isinstance(parsed, dict):
                 continue
 
-            instruction_type = parsed.get("type")
-            info = parsed.get("info") or {}
-
-            if instruction_type in (
+            if parsed.get("type") in (
                 "initializeMint",
                 "initializeMint2"
             ):
-                mint = info.get("mint")
+                mint = (parsed.get("info") or {}).get("mint")
 
                 if isinstance(mint, str):
                     mint_addresses.add(mint)
@@ -136,9 +144,13 @@ def get_creator_history(wallet):
         "failed_transactions": failed_transactions,
         "possible_mint_initializations": len(mint_addresses),
         "possible_mint_addresses": sorted(mint_addresses),
-        "recent_transactions": transactions
+        "recent_transactions": transactions,
+        "rate_limited": rate_limited,
+        "history_complete": (
+            not rate_limited
+            and checked_transactions == min(5, len(signatures))
+        )
     }
-
 
 def analyse_developer(token_address):
     """Combine RugCheck creator information and Solana history."""
