@@ -36,7 +36,7 @@ def fetch_history(wallet, cutoff, key=None):
     if not key or not ADDRESS.fullmatch(wallet):
         raise ValueError("Missing configured key or invalid address")
     params = [wallet, {"transactionDetails": "full", "encoding": "jsonParsed",
-                       "maxSupportedTransactionVersion": 0, "sortOrder": "desc",
+                       "maxSupportedTransactionVersion": 1, "sortOrder": "desc",
                        "limit": MAX_ROWS, "commitment": "finalized",
                        "filters": {"tokenAccounts": "balanceChanged",
                                    "blockTime": {"gte": cutoff - DAYS * 86400, "lt": cutoff}}}]

@@ -1,4 +1,6 @@
 import unittest
+import json
+import io
 from unittest.mock import patch
 import smart_money as s
 import whale_tracker as whale
@@ -20,6 +22,16 @@ def tx(idx, mint="B"*32, before=0, after=10, cash=-1000000000, program=s.PUMP, f
                     "logMessages":[f"Program {program} invoke [1]",f"Program log: Instruction: {name}",f"Program {program} success"]}}
 
 class Tests(unittest.TestCase):
+    def test_v1_history_request_and_secret_not_logged(self):
+        def response(req, timeout):
+            body=json.loads(req.data)
+            self.assertEqual(body["params"][1]["maxSupportedTransactionVersion"],1)
+            self.assertEqual(body["params"][1]["encoding"],"jsonParsed")
+            return io.BytesIO(b'{"result":{"data":[],"paginationToken":null}}')
+        with patch.object(s,"urlopen",side_effect=response):
+            self.assertEqual(s.fetch_history(W,NOW,key="test-secret"),([],False))
+
+
     def test_closed_net_includes_wallet_cash_fees(self):
         result=s.summarize([tx(2,before=10,after=0,cash=1200000000),tx(1)],W,NOW)
         self.assertEqual(result["closed"],1)
