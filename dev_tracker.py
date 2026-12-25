@@ -6,7 +6,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 RPC_URL = "https://api.mainnet.solana.com"
-MAX_TRANSACTIONS = 20
+MAX_TRANSACTIONS = 50
 
 
 def rpc_call(method, params):
@@ -42,12 +42,42 @@ def rpc_call(method, params):
 def get_creator_history(wallet):
     """Retrieve recent transactions with conservative rate limiting."""
 
-    signatures = rpc_call(
-        "getSignaturesForAddress",
-        [wallet, {"limit": MAX_TRANSACTIONS}]
-    )
+    signatures = []
+    before_signature = None
+    pagination_complete = True
 
-    if not isinstance(signatures, list):
+    while len(signatures) < MAX_TRANSACTIONS:
+        remaining = MAX_TRANSACTIONS - len(signatures)
+
+
+        options = {"limit": min(20, remaining)}
+
+        if before_signature:
+            options["before"] = before_signature
+
+        try:
+            batch = rpc_call(
+                "getSignaturesForAddress",
+                [wallet, options]
+            )
+        except Exception as exc:
+            print(f"Signature history lookup failed: {exc}")
+            pagination_complete = False
+            break
+
+        if not isinstance(batch, list) or not batch:
+            break
+
+        signatures.extend(batch)
+
+        before_signature = batch[-1].get("signature")
+
+        if len(batch) < options["limit"]:
+            break
+
+        time.sleep(1)
+
+    if not signatures:
         return None
 
     transactions = []
@@ -147,10 +177,10 @@ def get_creator_history(wallet):
                         "mint_authority": info.get("mintAuthority"),
                         "freeze_authority": info.get("freezeAuthority"),
                         "mint_authority_matches_wallet": (
-    None
-    if not info.get("mintAuthority")
-    else info.get("mintAuthority") == wallet
-),
+                                None
+                                if not info.get("mintAuthority")
+                                else info.get("mintAuthority") == wallet
+                        ),
                         "transaction_signature": signature,
                         "date": date
                     })
@@ -165,7 +195,8 @@ def get_creator_history(wallet):
         "recent_transactions": transactions,
         "rate_limited": rate_limited,
         "history_complete": (
-            not rate_limited
+            pagination_complete
+            and not rate_limited
             and checked_transactions == min(MAX_TRANSACTIONS, len(signatures))
         )
     }
