@@ -1,6 +1,6 @@
 # Early alert filter and optional continuous runner
 
-The primary watchlist now requires a preliminary profit-potential score of at least 7/10, 90% input coverage (all current market/security inputs), and no serious flags. The developer bot still performs further checks and can report a different score after enrichment. The preliminary score is a heuristic, not a forecast, profit probability or guarantee. Incomplete reports are retried on subsequent scans while the pool is eligible; strong filtering may yield no alerts.
+The primary watchlist now requires a preliminary profit-potential score of at least 5/10, 90% input coverage (all current market/security inputs), and no serious flags. The developer bot still performs further checks and can report a different score after enrichment. The preliminary score is a heuristic, not a forecast, profit probability or guarantee. Incomplete reports are retried on subsequent scans while the pool is eligible; strong filtering may yield no alerts.
 
 RugCheck lookups are performed in batches of three. Qualified alerts are emitted individually as checks complete, while developer and large-trade enrichment remains separate. The reported age is the pool age, not necessarily token age.
 
