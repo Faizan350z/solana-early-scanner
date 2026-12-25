@@ -12,6 +12,11 @@ DEX = "https://api.dexscreener.com"
 STATE = Path("scanner_state.json")
 DEVELOPER_QUEUE = Path("developer_queue.json")
 MAX_DEVELOPER_WALLETS = 2
+MAX_WHALE_POOLS = 2
+
+
+def whale_queue_path():
+    return STATE.with_name("whale_queue.json")
 
 MAX_AGE_SECONDS = 600
 MIN_LIQUIDITY_USD = 5_000
@@ -324,6 +329,7 @@ def calculate_score(liq, buys, volume, ratio, age):
 def main():
     # Queue is run-local, never restored from the alert history cache.
     DEVELOPER_QUEUE.unlink(missing_ok=True)
+    whale_queue_path().unlink(missing_ok=True)
     if os.environ.get("RUGCHECK_TEST_MODE") == "true":
         test_mint = "6jXqxdoM6eprZDTq25DaqRftB5bL2XxmLa4ru3p2BAGS"
 
@@ -444,13 +450,18 @@ def main():
             "Never connect your wallet to a scanner or share your seed phrase."
         )
 
-        candidates.append((score, liq, key, message, mint, creator))
+        top_owners = [
+            h["owner"] for h in (check.get("top_holders") or [])[:10]
+            if isinstance(h, dict) and isinstance(h.get("owner"), str)
+        ]
+        candidates.append((score, liq, key, message, mint, creator, pool_address, top_owners))
 
     candidates.sort(reverse=True, key=lambda x: (x[0], x[1]))
     developer_queue = []
+    whale_queue = []
     developer_enabled = os.environ.get("DEV_TELEGRAM_ENABLED", "").lower() == "true"
     selected_wallets = set()
-    for _, _, key, message, mint, creator in candidates[:MAX_ALERTS_PER_RUN]:
+    for _, liq, key, message, mint, creator, pool_address, top_owners in candidates[:MAX_ALERTS_PER_RUN]:
         if not creator:
             status = "Creator unknown — developer history not checked."
         elif not developer_enabled:
@@ -460,7 +471,12 @@ def main():
             selected_wallets.add(creator)
         else:
             status = f"Creator (RugCheck): {creator}\nDeveloper history not checked — per-run limit."
-        send_telegram(f"{message}\n\n👤 DEVELOPER: {status}")
+        whale_status = ("Large-trade follow-up queued." if len(whale_queue) < MAX_WHALE_POOLS
+                        else "Large-trade follow-up skipped — per-run limit.")
+        send_telegram(f"{message}\n\n👤 DEVELOPER: {status}\n🐋 {whale_status}")
+        if len(whale_queue) < MAX_WHALE_POOLS:
+            whale_queue.append({"mint": mint, "pool": pool_address, "liquidity": liq,
+                                "creator": creator, "top_owners": top_owners})
         sent.add(key)
         if creator in selected_wallets:
             developer_queue.append({"mint": mint, "creator": creator})
@@ -469,6 +485,8 @@ def main():
     # All primary alerts and their state are saved before the separate RPC step.
     if developer_queue:
         DEVELOPER_QUEUE.write_text(json.dumps(developer_queue))
+    if whale_queue:
+        whale_queue_path().write_text(json.dumps(whale_queue))
     
     print(f"Scanned {len(pools)} newest pools; sent {min(len(candidates), MAX_ALERTS_PER_RUN)} watchlist alert(s).")
 

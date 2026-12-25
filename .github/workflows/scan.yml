@@ -29,7 +29,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
 
     steps:
       - name: Check out scanner
@@ -83,3 +83,13 @@ jobs:
           DEV_TELEGRAM_CHAT_ID: ${{ secrets.DEV_TELEGRAM_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
           DEV_TELEGRAM_ENABLED: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN != '' && secrets.DEV_TELEGRAM_BOT_TOKEN != secrets.TELEGRAM_BOT_TOKEN && (secrets.DEV_TELEGRAM_CHAT_ID != '' || secrets.TELEGRAM_CHAT_ID != '') }}
         run: python developer_followup.py
+
+      - name: Large-trade activity follow-ups
+        if: ${{ success() && inputs.rugcheck_test_mode != true && inputs.developer_test_mode != true }}
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SMART_MONEY_WALLETS: ${{ vars.SMART_MONEY_WALLETS }}
+        run: python whale_tracker.py

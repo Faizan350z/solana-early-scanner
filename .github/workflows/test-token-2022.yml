@@ -6,6 +6,8 @@ on:
       - "test_token_2022.py"
       - "test_developer_integration.py"
       - "scanner.py"
+      - "whale_tracker.py"
+      - "test_whale_tracker.py"
       - "dev_tracker.py"
       - "developer_followup.py"
       - ".github/workflows/scan.yml"
@@ -25,7 +27,10 @@ jobs:
           python-version: "3.12"
 
       - name: Test scanner and developer integration (offline)
-        run: python -m unittest -v test_developer_integration
+        run: python -m unittest -v test_developer_integration test_whale_tracker
 
       - name: Test real Token-2022 mint transaction
         run: python test_token_2022.py
+
+      - name: Test live public pool trade response
+        run: python test_whale_tracker.py --live
