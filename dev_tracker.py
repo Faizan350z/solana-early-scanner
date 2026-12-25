@@ -146,6 +146,11 @@ def get_creator_history(wallet):
                         "wallet_checked": wallet,
                         "mint_authority": info.get("mintAuthority"),
                         "freeze_authority": info.get("freezeAuthority"),
+                        "mint_authority_matches_wallet": (
+    None
+    if not info.get("mintAuthority")
+    else info.get("mintAuthority") == wallet
+),
                         "transaction_signature": signature,
                         "date": date
                     })
