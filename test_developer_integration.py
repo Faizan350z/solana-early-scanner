@@ -165,6 +165,34 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("not confirmed launch", text)
         self.assertIn("initial mint authority matched", text)
 
+    def test_developer_alert_risk_meanings_and_unknown_cautions(self):
+        report = followup.format_followup("mint", "wallet", None,
+                 metrics={"liquidity": 6000}, security={"freeze_active": True,
+                 "risk_levels": ["warn"], "risk_details": [{"name": "Mutable metadata", "level": "warn"}]})
+        self.assertIn("RISK FACTORS — WHAT THEY MEAN", report)
+        self.assertIn("freeze token accounts", report)
+        self.assertIn("Mutable metadata (warn)", report)
+        self.assertIn("Unknown:", report)
+        self.assertIn("https://rugcheck.xyz/tokens/mint", report)
+        self.assertIn("capped at 3/10", report)
+
+    def test_maximum_message_length_keeps_risk_details_and_warning(self):
+        details = [{"mint_address": chr(65+i)*32, "mint_authority_matches_wallet": True,
+                    "token_program": "TOKEN_2022", "date": "2026-12-25T12:00:00+00:00"}
+                   for i in range(3)]
+        history = {"transactions_checked": 5, "transactions_found": 5,
+                   "failed_transactions": 0, "history_complete": True,
+                   "rate_limited": False, "mint_details": details}
+        security = {"mint_active": True, "freeze_active": True, "top10": 90, "lp_locked": 0,
+                    "insiders": 4, "risk_levels": ["danger"]*10,
+                    "risk_details": [{"name": "Risk "+str(i)+"x"*70, "level": "danger"} for i in range(10)]}
+        report = followup.format_followup("M"*32, "W"*32, history, name="X"*80, symbol="Y"*20,
+                                          security=security)
+        self.assertLessEqual(len(report.encode("utf-16-le"))//2, 3900)
+        self.assertIn("Mint authority active", report)
+        self.assertIn("Not a buy signal.", report)
+        self.assertIn("fomo.family/coin?address=", report)
+
     def test_empty_history_and_failed_lookup_are_not_safety_clearance(self):
         with patch.object(dev_tracker, "rpc_call", return_value=[]):
             result = dev_tracker.get_creator_history("wallet", max_transactions=5, rpc_timeout=3)

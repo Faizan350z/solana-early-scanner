@@ -5,7 +5,7 @@ import json
 import os
 import re
 import sys
-from profit_potential import score_potential
+from profit_potential import score_potential, risk_explanations
 
 SAMPLE_LIMIT = 5
 RPC_TIMEOUT = 3
@@ -30,10 +30,18 @@ def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_
                   f"⭐ Score: {score_text}",
                   f"Input coverage: {rating['coverage']}% (not confidence or win probability)",
                   "Unbacktested heuristic — not a forecast of profit, return or safety."])
+    lines.append("⚠️ RISK FACTORS — WHAT THEY MEAN")
     if rating["flags"]:
-        lines.append("⚠️ Risk override: " + "; ".join(rating["flags"]))
+        lines.append("🔴 Serious reported risk: profit-potential score capped at 3/10.")
+    notes = risk_explanations(metrics, security, trades, market)
+    if notes:
+        lines.extend(notes)
+    else:
+        lines.append("No specific risk was identified by these checks; this does not establish safety.")
     if rating["missing"]:
-        lines.append("Missing checks: " + ", ".join(rating["missing"]))
+        lines.append("⚪ Unknown: " + ", ".join(rating["missing"]) +
+                     ". These checks were not verified and earned no score credit.")
+    lines.append(f"Full security report: https://rugcheck.xyz/tokens/{mint}")
     if trades and trades.get("rows_checked"):
         lines.extend(["🐋 LARGE-TRADE SAMPLE",
                       f"Large buys/sells: {trades['large_buys']} / {trades['large_sells']}",
@@ -101,9 +109,19 @@ def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_
                 lines.append("FOMO may not list an untraded mint; ownership and launch status not established.")
         else:
             lines.append("No transaction details checked; activity unknown.")
-    lines.extend(["This is not full wallet history or proof of ownership, rug pulls or safety.",
-                  "Not a buy signal."])
-    return "\n\n".join(lines)
+    footer = "This is not full wallet history or proof of ownership, rug pulls or safety. Not a buy signal."
+    omitted = "Additional history lines omitted to fit Telegram. Review the linked reports."
+    full = "\n\n".join(lines + [footer])
+    if len(full.encode("utf-16-le")) // 2 <= 3900:
+        return full
+    # Never truncate a URL or explanation mid-line. Important risks appear first.
+    kept = []
+    for line in lines:
+        test = "\n\n".join(kept + [line, omitted, footer])
+        if len(test.encode("utf-16-le")) // 2 > 3900:
+            break
+        kept.append(line)
+    return "\n\n".join(kept + [omitted, footer])
 
 
 def developer_credentials():

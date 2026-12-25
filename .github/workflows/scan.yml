@@ -82,7 +82,7 @@ jobs:
           SMART_MONEY_WALLETS: ${{ vars.SMART_MONEY_WALLETS }}
         run: python whale_tracker.py
 
-      - name: Dedicated developer bot — coin and history follow-ups
+      - name: Dedicated developer bot — score, risk explanations and history
         if: ${{ success() && inputs.rugcheck_test_mode != true && inputs.developer_test_mode != true }}
         timeout-minutes: 1
         continue-on-error: true
