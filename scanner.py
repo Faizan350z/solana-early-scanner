@@ -28,9 +28,9 @@ def get_json(url):
     with urlopen(req, timeout=18) as response:
         return json.loads(response.read().decode("utf-8"))
 
-def send_telegram(message):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+def send_telegram(message, *, token=None, chat_id=None):
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN", "") if token is None else token).strip()
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID", "") if chat_id is None else chat_id).strip()
 
     if not token or not chat_id:
         print("Telegram secrets are not configured; printing alerts only.")
@@ -64,7 +64,7 @@ def send_telegram(message):
                 return
 
         except Exception as exc:
-            print(f"Telegram attempt {attempt + 1}/3 failed: {exc}")
+            print(f"Telegram attempt {attempt + 1}/3 failed: {type(exc).__name__}")
 
             if attempt == 2:
                 raise
@@ -448,12 +448,15 @@ def main():
 
     candidates.sort(reverse=True, key=lambda x: (x[0], x[1]))
     developer_queue = []
+    developer_enabled = os.environ.get("DEV_TELEGRAM_ENABLED", "").lower() == "true"
     selected_wallets = set()
     for _, _, key, message, mint, creator in candidates[:MAX_ALERTS_PER_RUN]:
         if not creator:
             status = "Creator unknown — developer history not checked."
+        elif not developer_enabled:
+            status = f"Creator (RugCheck): {creator}\nSeparate developer bot not configured — history not checked."
         elif creator in selected_wallets or len(selected_wallets) < MAX_DEVELOPER_WALLETS:
-            status = f"Creator (RugCheck): {creator}\nLimited developer history follow-up queued."
+            status = f"Creator (RugCheck): {creator}\nLimited history follow-up queued for the separate developer bot."
             selected_wallets.add(creator)
         else:
             status = f"Creator (RugCheck): {creator}\nDeveloper history not checked — per-run limit."

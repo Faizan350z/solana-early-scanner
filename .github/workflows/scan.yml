@@ -11,6 +11,11 @@ on:
 
   workflow_dispatch:
     inputs:
+      developer_test_mode:
+        description: "Send a test alert ONLY to the separate developer bot"
+        required: false
+        type: boolean
+        default: false
       rugcheck_test_mode:
         description: "Send a RugCheck test alert to Telegram"
         required: false
@@ -35,7 +40,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Test separate developer bot
+        if: ${{ inputs.developer_test_mode == true }}
+        env:
+          DEV_TELEGRAM_BOT_TOKEN: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN }}
+          DEV_TELEGRAM_CHAT_ID: ${{ secrets.DEV_TELEGRAM_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          DEV_TELEGRAM_ENABLED: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN != '' && secrets.DEV_TELEGRAM_BOT_TOKEN != secrets.TELEGRAM_BOT_TOKEN && (secrets.DEV_TELEGRAM_CHAT_ID != '' || secrets.TELEGRAM_CHAT_ID != '') }}
+        run: python developer_followup.py --test
+
       - name: Restore scanner history
+        if: ${{ inputs.developer_test_mode != true }}
         uses: actions/cache/restore@v4
         with:
           path: scanner_state.json
@@ -44,25 +58,28 @@ jobs:
             scanner-state-
 
       - name: Run scanner
+        if: ${{ inputs.developer_test_mode != true }}
         timeout-minutes: 3
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RUGCHECK_TEST_MODE: ${{ inputs.rugcheck_test_mode }}
+          DEV_TELEGRAM_ENABLED: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN != '' && secrets.DEV_TELEGRAM_BOT_TOKEN != secrets.TELEGRAM_BOT_TOKEN && (secrets.DEV_TELEGRAM_CHAT_ID != '' || secrets.TELEGRAM_CHAT_ID != '') }}
         run: python scanner.py
 
       - name: Save scanner history
-        if: ${{ success() && inputs.rugcheck_test_mode != true }}
+        if: ${{ success() && inputs.rugcheck_test_mode != true && inputs.developer_test_mode != true }}
         uses: actions/cache/save@v4
         with:
           path: scanner_state.json
           key: scanner-state-${{ github.run_id }}
 
       - name: Developer history follow-ups
-        if: ${{ success() && inputs.rugcheck_test_mode != true }}
+        if: ${{ success() && inputs.rugcheck_test_mode != true && inputs.developer_test_mode != true }}
         timeout-minutes: 1
         continue-on-error: true
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DEV_TELEGRAM_BOT_TOKEN: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN }}
+          DEV_TELEGRAM_CHAT_ID: ${{ secrets.DEV_TELEGRAM_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          DEV_TELEGRAM_ENABLED: ${{ secrets.DEV_TELEGRAM_BOT_TOKEN != '' && secrets.DEV_TELEGRAM_BOT_TOKEN != secrets.TELEGRAM_BOT_TOKEN && (secrets.DEV_TELEGRAM_CHAT_ID != '' || secrets.TELEGRAM_CHAT_ID != '') }}
         run: python developer_followup.py

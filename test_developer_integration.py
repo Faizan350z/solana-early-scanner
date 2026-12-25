@@ -23,6 +23,46 @@ def pool(mint, i):
 
 
 class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict("os.environ", {"DEV_TELEGRAM_ENABLED": "true",
+                                       "DEV_TELEGRAM_BOT_TOKEN": "developer-test-token",
+                                       "DEV_TELEGRAM_CHAT_ID": "test-chat"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_separate_bot_routes_only_to_developer_credentials(self):
+        with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "scanner-test-token",
+                                       "TELEGRAM_CHAT_ID": "scanner-chat"}), \
+             patch.object(followup, "telegram_transport") as transport:
+            followup.send_telegram("developer message")
+            transport.assert_called_once_with("developer message", token="developer-test-token", chat_id="test-chat")
+
+    def test_missing_or_same_bot_config_never_falls_back(self):
+        with patch.dict("os.environ", {"DEV_TELEGRAM_ENABLED": "false",
+                                       "TELEGRAM_BOT_TOKEN": "scanner-test-token"}), \
+             patch.object(followup, "telegram_transport") as transport, \
+             patch.object(followup, "get_creator_history") as lookup:
+            with self.assertRaises(RuntimeError):
+                followup.send_telegram("developer message")
+            followup.main()
+            transport.assert_not_called()
+            lookup.assert_not_called()
+
+    def test_scanner_keeps_sending_when_developer_bot_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            queue = Path(tmp) / "queue.json"
+            with patch.dict("os.environ", {"DEV_TELEGRAM_ENABLED": "false", "RUGCHECK_TEST_MODE": "false"}), \
+                 patch.object(scanner, "STATE", state), patch.object(scanner, "DEVELOPER_QUEUE", queue), \
+                 patch.object(scanner, "get_json", return_value={"data": [pool("mint", 0)]}), \
+                 patch.object(scanner, "rugcheck_report", return_value={"available": True, "creator": "wallet"}), \
+                 patch.object(scanner, "send_telegram") as send:
+                scanner.main()
+                send.assert_called_once()
+                self.assertIn("Separate developer bot not configured", send.call_args.args[0])
+                self.assertFalse(queue.exists())
+                self.assertTrue(state.exists())
+
     def test_primary_alerts_and_cache_before_followup_with_wallet_cap(self):
         creators = {"mint1": "wallet1", "mint2": "wallet2", "mint3": "wallet3",
                     "mint4": "wallet1", "mint5": None}

@@ -1,7 +1,9 @@
 """Best-effort creator history after all primary alerts have been sent."""
 from dev_tracker import get_creator_history
-from scanner import DEVELOPER_QUEUE, MAX_DEVELOPER_WALLETS, send_telegram
+from scanner import DEVELOPER_QUEUE, MAX_DEVELOPER_WALLETS, send_telegram as telegram_transport
 import json
+import os
+import sys
 
 SAMPLE_LIMIT = 5
 RPC_TIMEOUT = 3
@@ -42,7 +44,28 @@ def format_followup(mint, creator, history):
     return "\n".join(lines)
 
 
+def developer_credentials():
+    token = os.environ.get("DEV_TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("DEV_TELEGRAM_CHAT_ID", "").strip()
+    # GitHub computes this flag without passing the scanner's bot token here.
+    enabled = os.environ.get("DEV_TELEGRAM_ENABLED", "").lower() == "true"
+    if not enabled or not token or not chat_id:
+        return None
+    return token, chat_id
+
+
+def send_telegram(message):
+    credentials = developer_credentials()
+    if not credentials:
+        raise RuntimeError("Separate developer Telegram bot is not configured.")
+    token, chat_id = credentials
+    telegram_transport(message, token=token, chat_id=chat_id)
+
+
 def main():
+    if not developer_credentials():
+        print("Separate developer bot not configured; no developer messages sent.")
+        return
     if not DEVELOPER_QUEUE.exists():
         print("No developer follow-ups queued.")
         return
@@ -71,4 +94,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--test" in sys.argv:
+        send_telegram("🧪 DEVELOPER TRACKER TEST\nSeparate developer bot is connected. Not a buy signal.")
+    else:
+        main()
