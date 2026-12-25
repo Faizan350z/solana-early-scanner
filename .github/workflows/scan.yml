@@ -80,6 +80,7 @@ jobs:
         continue-on-error: true
         env:
           SMART_MONEY_WALLETS: ${{ vars.SMART_MONEY_WALLETS }}
+          HELIUS_API_KEY: ${{ secrets.HELIUS_API_KEY }}
         run: python whale_tracker.py
 
       - name: Dedicated developer bot — score, risk explanations and history

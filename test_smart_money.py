@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import patch
 import smart_money as s
+import whale_tracker as whale
+import developer_followup as followup
 
 W = "A"*32
 NOW = 1760000000
@@ -63,6 +65,31 @@ class Tests(unittest.TestCase):
         row=tx(1)
         row["transaction"]["message"]["instructions"].append({"programId":s.SYSTEM,"parsed":{"type":"transfer","info":{"source":W,"destination":"X"*32}}})
         self.assertIsNone(s.analyze_row(row,W)[1])
+
+class Integration(unittest.TestCase):
+    def test_budget_and_cutoff_and_separate_report(self):
+        sample={"wallet_candidates":[{"wallet":W,"cutoff":NOW,"buy_usd":900,"sell_usd":0}]*3,
+                "rows_checked":1,"large_buys":1,"large_sells":0,"buy_usd":900,"sell_usd":0,
+                "unique_buyers":1,"unique_sellers":0,"repeated_buyers":0}
+        report={"qualifies":True,"closed":12,"distinct":6,"win_rate":75,"net_sol":2.5,"rows":100}
+        with patch.dict("os.environ",{"HELIUS_API_KEY":"test-secret"}), patch.object(s,"verify",return_value=report) as verify:
+            remaining=whale.enrich_profitability(sample,"current-mint",1)
+            self.assertEqual(remaining,0)
+            verify.assert_called_once_with(W,NOW,excluded_mint="current-mint")
+        msg=followup.format_followup("current-mint",None,None,trades=sample)
+        self.assertIn("Historically profitable samples: 1/1",msg)
+        self.assertIn("prior closed cycles".lower(),msg.lower())
+        self.assertIn("not full wallet profit",msg)
+        self.assertNotIn("test-secret",msg)
+
+    def test_api_failure_never_qualifies_and_stops(self):
+        sample={"wallet_candidates":[{"wallet":W,"cutoff":NOW,"buy_usd":900,"sell_usd":0}]*2}
+        with patch.dict("os.environ",{"HELIUS_API_KEY":"test-secret"}), patch.object(s,"verify",side_effect=ValueError("secret")) as verify:
+            remaining=whale.enrich_profitability(sample,"current",2)
+        self.assertEqual(remaining,0)
+        self.assertEqual(sample["wallet_history"],[])
+        self.assertEqual(verify.call_count,1)
+
 
 if __name__ == "__main__":
     unittest.main()

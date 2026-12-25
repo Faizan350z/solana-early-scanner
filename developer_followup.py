@@ -53,6 +53,32 @@ def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_
             lines.append(f"Watched-wallet buys/sells: {fmt_usd(trades['watch_buy_usd'])} / {fmt_usd(trades['watch_sell_usd'])}")
     else:
         lines.append("🐋 Large-trade sample: unavailable or per-run limit.")
+    lines.append("💰 HISTORICAL WALLET PROFITABILITY")
+    wallet_history = (trades or {}).get("wallet_history") or []
+    if wallet_history:
+        qualified = [w for w in wallet_history if w.get("qualifies")]
+        lines.append(f"Historically profitable samples: {len(qualified)}/{len(wallet_history)} checked wallets.")
+        for w in wallet_history:
+            status = "QUALIFIED SAMPLE" if w.get("qualifies") else "NOT VERIFIED"
+            label = w["wallet"]
+            lines.append(f"{status} | {label[:6]}…{label[-4:]} | recent buys/sells "
+                         f"{fmt_usd(w['buy_usd'])} / {fmt_usd(w['sell_usd'])}")
+            if w["closed"]:
+                lines.append(f"Prior closed cycles: {w['closed']} across {w['distinct']} coins; "
+                             f"win rate {w['win_rate']:.0f}%; net {w['net_sol']:+.4f} SOL. "
+                             f"Sample: {w['rows']} transactions (max 100, within prior 30d).")
+                factor = w.get("profit_factor")
+                factor_text = f"{factor:.2f}" if factor is not None else "not available (no measured losses)"
+                lines.append(f"Profit factor: {factor_text}; unknown exits: {w.get('unknown_exits', 0)}; "
+                             f"open cycles: {w.get('open_cycles', 0)}."
+                             + (" Older history not fetched." if w.get("truncated") else ""))
+            else:
+                lines.append(f"No clean closed cycles in {w['rows']} recent transactions; profitability unknown.")
+        lines.append("SOL cash-flow on supported swap transactions, not full wallet profit. "
+                     "Open positions, unsupported trades and unknown entry costs excluded. Past results do not predict profit.")
+    else:
+        lines.append("Not verified — " + (trades or {}).get("wallet_history_status",
+                     "no trade sample or per-run limit") + ".")
     lines.append("👤 CREATOR HISTORY")
     if creator:
         lines.extend([f"Creator (RugCheck): {creator}", f"https://solscan.io/account/{creator}"])

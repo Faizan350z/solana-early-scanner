@@ -234,6 +234,26 @@ def live_probe():
     if not result["rows"] or result["unreadable"]:
         print("No usable live history schema verified.")
         return 1
+    # Check current observed trading wallets for real parser coverage as well.
+    # A lack of closed cycles is a legitimate outcome; never manufacture evidence.
+    try:
+        import scanner
+        import whale_tracker
+        from datetime import datetime
+        payload = scanner.get_json(f"{scanner.GT}/networks/solana/new_pools?include=base_token&page=1")
+        pools = sorted(payload["data"], key=lambda p: p.get("attributes", {}).get("transactions", {}).get("m5", {}).get("buys") or 0, reverse=True)
+        for pool in pools[:1]:
+            mint = scanner.included_token_address(pool)
+            rows = whale_tracker.fetch_trades(pool["id"].removeprefix("solana_"))
+            if not rows:
+                continue
+            latest = max(datetime.fromisoformat(r["attributes"]["block_timestamp"].replace("Z", "+00:00")) for r in rows)
+            sample = whale_tracker.summarize(rows, mint, pool["attributes"].get("reserve_in_usd"), now=latest)
+            for candidate in sample["wallet_candidates"][:2]:
+                trial = verify(candidate["wallet"], int(time.time()))
+                print("Live observed-wallet sample:", json.dumps(trial))
+    except Exception as exc:
+        print("Optional live observed-wallet probe unavailable:", type(exc).__name__)
     return 0
 
 

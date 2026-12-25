@@ -8,6 +8,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import scanner
+import smart_money
 
 WINDOW_MINUTES = 5
 MIN_LARGE_USD = 500
@@ -56,6 +57,7 @@ def summarize(rows, mint, liquidity, creator=None, top_owners=(), watchlist=(), 
     watched = set(filter(address, watchlist))
     creator = address(creator)
     buyers, sellers, buy_txs, seen = set(), set(), {}, set()
+    candidates = {}
     for row in rows[:MAX_ROWS]:
         if not isinstance(row, dict) or not isinstance(row.get("attributes"), dict):
             result["unusable"] += 1
@@ -103,6 +105,11 @@ def summarize(rows, mint, liquidity, creator=None, top_owners=(), watchlist=(), 
         (buyers if side == "buy" else sellers).add(sender)
         if side == "buy" and isinstance(tx, str) and tx:
             buy_txs.setdefault(sender, set()).add(tx)
+        if sender != creator:
+            candidate = candidates.setdefault(sender, {"wallet": sender, "buy_usd": 0.0,
+                                                         "sell_usd": 0.0, "cutoff": int(stamp.timestamp())})
+            candidate[f"{side}_usd"] += usd
+            candidate["cutoff"] = min(candidate["cutoff"], int(stamp.timestamp()))
         if sender == creator:
             result[f"creator_{side}_usd"] += usd
         if sender in owners:
@@ -113,7 +120,37 @@ def summarize(rows, mint, liquidity, creator=None, top_owners=(), watchlist=(), 
                   repeated_buyers=sum(len(txs) >= 2 for txs in buy_txs.values()),
                   creator_known=bool(creator), top_owners_known=len(owners),
                   watchlist_size=len(watched))
+    # Select the largest sampled buyer and seller (excluding the reported creator).
+    selected = []
+    for side in ("buy", "sell"):
+        ranked = sorted(candidates.values(), key=lambda c: (-c[f"{side}_usd"], c["wallet"]))
+        for candidate in ranked:
+            if candidate[f"{side}_usd"] > 0 and candidate not in selected:
+                selected.append(candidate)
+                break
+    result["wallet_candidates"] = selected
     return result
+
+
+def enrich_profitability(result, mint, budget):
+    result["wallet_history"] = []
+    if not os.environ.get("HELIUS_API_KEY", "").strip():
+        result["wallet_history_status"] = "Helius key unavailable"
+        return budget
+    for candidate in result.get("wallet_candidates", []):
+        if budget <= 0:
+            break
+        budget -= 1
+        try:
+            report = smart_money.verify(candidate["wallet"], candidate["cutoff"], excluded_mint=mint)
+        except Exception as exc:
+            print(f"Helius wallet check unavailable: {type(exc).__name__}")
+            result["wallet_history_status"] = "API unavailable or rate limited"
+            # Stop further requests on any failure; free-first best effort.
+            return 0
+        result["wallet_history"].append({**candidate, **report})
+    result["wallet_history_status"] = "Bounded historical sample" if result["wallet_history"] else "No candidates or per-run limit"
+    return budget
 
 
 def format_report(mint, pool, result):
@@ -181,6 +218,7 @@ def main():
     watchlist = re.split(r"[\s,]+", os.environ.get("SMART_MONEY_WALLETS", ""))
     queue = json.loads(path.read_text())
     rate_limited = False
+    wallet_budget = smart_money.MAX_WALLETS
     for item in queue[:scanner.MAX_WHALE_POOLS]:
         result = None
         if not rate_limited:
@@ -194,6 +232,8 @@ def main():
                 print(f"Trade API HTTP {exc.code}; unavailable.")
             except Exception as exc:
                 print(f"Trade lookup unavailable: {type(exc).__name__}")
+        if result and result["rows_checked"]:
+            wallet_budget = enrich_profitability(result, item["mint"], wallet_budget)
         try:
             record_creator_market(item, result)
         except Exception as exc:
