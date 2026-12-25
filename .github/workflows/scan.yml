@@ -74,7 +74,7 @@ jobs:
           path: scanner_state.json
           key: scanner-state-${{ github.run_id }}
 
-      - name: Silent large-trade enrichment
+      - name: Silent large-trade and historical wallet enrichment
         if: ${{ success() && inputs.rugcheck_test_mode != true && inputs.developer_test_mode != true }}
         timeout-minutes: 1
         continue-on-error: true
