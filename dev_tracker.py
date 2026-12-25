@@ -173,6 +173,7 @@ def get_creator_history(wallet):
 
                     mint_details.append({
                         "mint_address": mint,
+                        "program_id": instruction.get("programId"),
                         "wallet_checked": wallet,
                         "mint_authority": info.get("mintAuthority"),
                         "freeze_authority": info.get("freezeAuthority"),
