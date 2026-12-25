@@ -1,0 +1,341 @@
+"""Read-only $5 USDC quote-based paper tracking; no wallet, transactions or execution."""
+import json
+import os
+import re
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+QUOTE_URL = "https://api.jup.ag/swap/v2/order"
+SIZE = 5_000_000  # USDC atomic units (6 decimals)
+SLIPPAGE_BPS = 100  # 1% conservative per leg
+EXTRA_COST = 50_000  # $0.05 assumed round-trip additional cost, not actual fees
+HORIZON = 300
+GRACE = 30
+SPOOL_LIMIT = 500
+MINT = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}\Z")
+
+
+def enabled(env):
+    return env.get("PAPER_TRACKER_ENABLED", "").lower() == "true"
+
+
+def record_signal(mint, name, pool, score, *, cwd=None, now=None):
+    """Atomic local handoff after Telegram accepted the primary alert."""
+    if not MINT.fullmatch(mint) or mint == USDC:
+        return
+    root = Path(cwd or Path.cwd()) / "paper_signals"
+    root.mkdir(exist_ok=True)
+    if sum(1 for _ in root.glob("*.json")) >= SPOOL_LIMIT:
+        print("Paper tracker spool full; signal not recorded.", flush=True)
+        return
+    event = {"mint": mint, "name": " ".join(str(name).split())[:80], "pool": pool,
+             "score": float(score), "alert_at": time.time() if now is None else now}
+    name_id = uuid4().hex
+    tmp = root / (name_id + ".tmp")
+    tmp.write_text(json.dumps(event), encoding="utf-8")
+    tmp.replace(root / (name_id + ".json"))
+
+
+class QuoteUnavailable(Exception):
+    pass
+
+
+class QuoteClient:
+    def __init__(self, api_key, *, clock=time.monotonic, sleep=time.sleep, opener=urlopen):
+        self.api_key, self.clock, self.sleep, self.opener = api_key, clock, sleep, opener
+        self.last_request = None
+
+    def quote(self, input_mint, output_mint, amount):
+        # Free API: at most one request/second. No taker or execution endpoint.
+        if self.last_request is not None:
+            self.sleep(max(0, 1.1 - (self.clock() - self.last_request)))
+        query = urlencode({"inputMint": input_mint, "outputMint": output_mint,
+                           "amount": str(amount), "swapMode": "ExactIn",
+                           "slippageBps": SLIPPAGE_BPS})
+        req = Request(QUOTE_URL + "?" + query, headers={"x-api-key": self.api_key,
+                      "Accept": "application/json", "User-Agent": "SolanaPaperTracker/1.0"})
+        self.last_request = self.clock()
+        try:
+            with self.opener(req, timeout=5) as response:
+                data = json.loads(response.read())
+            return conservative_output(data, input_mint, output_mint, amount)
+        except HTTPError as exc:
+            raise QuoteUnavailable("HTTP " + str(exc.code)) from None
+        except QuoteUnavailable:
+            raise
+        except Exception as exc:
+            raise QuoteUnavailable(type(exc).__name__) from None
+
+
+def conservative_output(data, input_mint, output_mint, amount):
+    if not isinstance(data, dict) or data.get("error") or not data.get("routePlan"):
+        raise QuoteUnavailable("No usable route")
+    if data.get("inputMint") != input_mint or data.get("outputMint") != output_mint:
+        raise QuoteUnavailable("Quote mint mismatch")
+    try:
+        if int(data["inAmount"]) != amount:
+            raise ValueError()
+        out = int(data["outAmount"])
+        # Apply a fixed 1% haircut even when the API returns a higher threshold.
+        conservative = out * (10_000 - SLIPPAGE_BPS) // 10_000
+        threshold = data.get("otherAmountThreshold")
+        if threshold is not None:
+            conservative = min(conservative, int(threshold))
+        if conservative <= 0:
+            raise ValueError()
+        return conservative
+    except (ValueError, TypeError, KeyError, OverflowError):
+        raise QuoteUnavailable("Missing or invalid quote amounts") from None
+
+
+class Store:
+    """PostgreSQL in production; SQLite interface for deterministic offline tests."""
+    def __init__(self, connection, postgres=False):
+        self.connection, self.postgres = connection, postgres
+        self.execute("""CREATE TABLE IF NOT EXISTS paper_v1_positions (
+            mint TEXT PRIMARY KEY, status TEXT NOT NULL, due DOUBLE PRECISION NOT NULL,
+            score DOUBLE PRECISION NOT NULL, pnl BIGINT, payload TEXT NOT NULL)""")
+        self.execute("""CREATE INDEX IF NOT EXISTS paper_v1_due
+                      ON paper_v1_positions (status, due)""")
+        self.execute("""CREATE TABLE IF NOT EXISTS paper_v1_outbox (
+            id TEXT PRIMARY KEY, message TEXT NOT NULL)""")
+        self.connection.commit()
+
+    def execute(self, sql, params=()):
+        cursor = self.connection.cursor()
+        cursor.execute(sql.replace("?", "%s") if self.postgres else sql, params)
+        return cursor
+
+    def ingest(self, event):
+        data = dict(event, status="entry", due=event["alert_at"], stage=0, samples=[])
+        self.execute("""INSERT INTO paper_v1_positions
+            (mint,status,due,score,pnl,payload) VALUES (?,?,?,?,?,?)
+            ON CONFLICT(mint) DO NOTHING""",
+            (data["mint"], "entry", data["due"], data["score"], None, json.dumps(data)))
+        self.connection.commit()
+
+    def due(self, now):
+        rows = self.execute("""SELECT payload FROM paper_v1_positions
+            WHERE status IN ('entry','open') AND due <= ? ORDER BY due LIMIT 20""",
+                            (now,)).fetchall()
+        self.connection.commit()
+        return [json.loads(row[0]) for row in rows]
+
+    def save(self, data, notification=None):
+        self.execute("""UPDATE paper_v1_positions SET status=?,due=?,pnl=?,payload=?
+                    WHERE mint=?""", (data["status"], data["due"], data.get("pnl"),
+                                     json.dumps(data), data["mint"]))
+        if notification:
+            key, message = notification
+            self.execute("""INSERT INTO paper_v1_outbox (id,message) VALUES (?,?)
+                        ON CONFLICT(id) DO NOTHING""", (key, message))
+        self.connection.commit()
+
+    def summary(self):
+        rows = self.execute("""SELECT status, COUNT(*),
+                    SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END)
+                    FROM paper_v1_positions GROUP BY status""").fetchall()
+        self.connection.commit()
+        counts = {status: (int(n), int(w or 0)) for status, n, w in rows}
+        closed, wins = counts.get("closed", (0, 0))
+        no_exit = counts.get("exit_unavailable", (0, 0))[0]
+        no_entry = counts.get("entry_unavailable", (0, 0))[0]
+        return {"closed": closed, "wins": wins, "no_exit": no_exit, "no_entry": no_entry,
+                "open": counts.get("open", (0, 0))[0], "pending": counts.get("entry", (0, 0))[0]}
+
+    def next_message(self):
+        row = self.execute("SELECT id,message FROM paper_v1_outbox ORDER BY id LIMIT 1").fetchone()
+        self.connection.commit()
+        return row
+
+    def sent(self, key):
+        self.execute("DELETE FROM paper_v1_outbox WHERE id=?", (key,))
+        self.connection.commit()
+
+    def close(self):
+        self.connection.close()
+
+
+def open_store(url):
+    # Production requires a persistent database. Import lazily so scanner and tests
+    # remain independent of the extra dependency unless paper tracking is enabled.
+    import psycopg
+    conn = psycopg.connect(url, connect_timeout=4)
+    try:
+        # A rolling deployment can briefly run two instances. Only one worker
+        # may update outcomes or deliver outbox messages at a time.
+        acquired = conn.execute("SELECT pg_try_advisory_lock(671205, 1001)").fetchone()[0]
+        if not acquired:
+            raise RuntimeError("Another tracker worker holds the lock")
+        conn.commit()
+        return Store(conn, postgres=True)
+    except Exception:
+        conn.close()
+        raise
+
+
+def pnl_usdc(exit_amount):
+    return exit_amount - SIZE - EXTRA_COST
+
+
+def pnl_line(pnl):
+    return f"{pnl / 1_000_000:+.3f} USDC ({pnl / SIZE * 100:+.2f}%)"
+
+
+def format_stats(stats):
+    closed, wins = stats["closed"], stats["wins"]
+    entered = closed + stats["no_exit"]
+    reported = f"{100*wins/closed:.1f}%" if closed else "N/A"
+    conservative = f"{100*wins/entered:.1f}%" if entered else "N/A"
+    return (f"📊 Recorded outcomes: {closed} quotable exits | {wins} positive | "
+            f"{closed-wins} non-positive\n"
+            f"Resolved-only simulated win rate: {reported}\n"
+            f"Confirmed positive / all finished entries: {conservative}\n"
+            f"No exit quote: {stats['no_exit']} | No entry quote: {stats['no_entry']}\n"
+            f"Still tracking: {stats['open'] + stats['pending']}\n"
+            "Historical paper results only; not odds for the next coin.")
+
+
+def header(data, label):
+    return (f"🧪 PAPER TRACKER — {label}\n"
+            f"Token: {data['name']} | Score: {data['score']:.1f}/10\n"
+            f"CA: {data['mint']}\n"
+            f"5 USDC simulation | No real trade\n")
+
+
+def process_position(store, quote, data, now, *, clock=time.time):
+    """One due action. Never backfill missing prices with later quotes."""
+    stage = data["stage"]
+    deadline = data["alert_at"] if stage == 0 else data["entry_at"] + stage * 60
+    try:
+        if now > deadline + GRACE:
+            raise QuoteUnavailable("Quote window missed")
+        amount = SIZE if stage == 0 else data["token_amount"]
+        direction = (USDC, data["mint"]) if stage == 0 else (data["mint"], USDC)
+        out = quote.quote(*direction, amount)
+        measured = clock()
+        if measured > deadline + GRACE:
+            raise QuoteUnavailable("Quote arrived after window")
+    except QuoteUnavailable as exc:
+        measured = clock()
+        if measured < deadline + GRACE:
+            data["due"] = min(measured + 5, deadline + GRACE)
+            store.save(data)
+            return
+        reason = str(exc)
+        if stage == 0:
+            data.update(status="entry_unavailable", due=0)
+            store.save(data, (data["mint"] + ":entry-none", header(data, "NO ENTRY QUOTE") +
+                       f"{reason}. No simulated entry; not counted as a trade."))
+        elif stage == HORIZON // 60:
+            data.update(status="exit_unavailable", due=0)
+            stats = store.summary()
+            stats["no_exit"] += 1
+            stats["open"] -= 1
+            store.save(data, (data["mint"] + ":final-none", header(data, "NO FIVE-MINUTE EXIT QUOTE") +
+                       f"{reason}. Exit unverified; not treated as a confirmed profit or realized loss.\n" +
+                       format_stats(stats)))
+        else:
+            data["samples"].append({"minute": stage, "unavailable": reason})
+            data.update(stage=stage+1, due=data["entry_at"]+(stage+1)*60)
+            store.save(data)
+        return
+
+    if stage == 0:
+        data.update(status="open", stage=1, token_amount=out, entry_at=measured, due=measured+60)
+        store.save(data)
+        return
+
+    pnl = pnl_usdc(out)
+    data["samples"].append({"minute": stage, "at": measured, "exit_amount": out, "pnl": pnl})
+    if stage == HORIZON // 60:
+        data.update(status="closed", due=0, pnl=pnl)
+        stats = store.summary()
+        stats["closed"] += 1
+        stats["wins"] += int(pnl > 0)
+        stats["open"] -= 1
+        verdict = "POSITIVE" if pnl > 0 else "NON-POSITIVE"
+        text = (header(data, "5-MINUTE RESULT — " + verdict) +
+                f"Estimated net result: {pnl_line(pnl)}\n"
+                f"Entry quote delay: {data['entry_at']-data['alert_at']:.1f}s | "
+                f"Exit at {measured-data['entry_at']:.1f}s\n"
+                "Model: 1% slippage haircut per leg + 0.05 USDC estimated extra round-trip cost. "
+                "Actual fills, FOMO fees, rent, network fees and taxes may differ.\n" +
+                format_stats(stats))
+        store.save(data, (data["mint"] + ":final", text))
+    else:
+        data.update(stage=stage+1, due=data["entry_at"]+(stage+1)*60)
+        msg = None
+        if stage == 1:
+            msg = (data["mint"] + ":minute1", header(data, "1-MINUTE REVIEW") +
+                   f"Estimated exit now: {pnl_line(pnl)}\n"
+                   "Quote-based estimate, not a buy or sell recommendation.")
+        store.save(data, msg)
+
+
+def ingest_spool(store, cwd):
+    root = Path(cwd) / "paper_signals"
+    if not root.is_dir():
+        return
+    for path in sorted(root.glob("*.json"))[:SPOOL_LIMIT]:
+        try:
+            event = json.loads(path.read_text(encoding="utf-8"))
+            if not MINT.fullmatch(event["mint"]) or event["mint"] == USDC:
+                raise ValueError("invalid mint")
+        except (OSError, ValueError, KeyError, TypeError):
+            print("Paper tracker skipped malformed spool event.", flush=True)
+            path.rename(path.with_suffix(".invalid"))
+            continue
+        store.ingest(event)
+        path.unlink(missing_ok=True)
+
+
+def send_notification(token, chat_id, message):
+    payload = urlencode({"chat_id": chat_id, "text": message,
+                         "disable_web_page_preview": "true"}).encode()
+    req = Request("https://api.telegram.org/bot" + token + "/sendMessage",
+                  data=payload, method="POST")
+    try:
+        with urlopen(req, timeout=4) as response:
+            return bool(json.loads(response.read()).get("ok"))
+    except Exception as exc:
+        print(f"Paper tracker notification pending: {type(exc).__name__}", flush=True)
+        return False
+
+
+def worker_loop(env, cwd, stop):
+    quote = QuoteClient(env["JUPITER_API_KEY"])
+    store = None
+    print("Paper tracker enabled: 5 USDC, 5-minute quote simulation.", flush=True)
+    while not stop.is_set():
+        try:
+            if store is None:
+                store = open_store(env["PAPER_DATABASE_URL"])
+                print("Paper tracker persistent database connected.", flush=True)
+            ingest_spool(store, cwd)
+            for data in store.due(time.time()):
+                if stop.is_set():
+                    break
+                process_position(store, quote, data, time.time())
+            row = store.next_message()
+            if row and send_notification(env["DEV_TELEGRAM_BOT_TOKEN"], env["DEV_TELEGRAM_CHAT_ID"], row[1]):
+                store.sent(row[0])
+        except Exception as exc:
+            # Never print exception details: URLs or credentials may be present.
+            print(f"Paper tracker error: {type(exc).__name__}; retrying.", flush=True)
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+            store = None
+            stop.wait(10)
+            continue
+        stop.wait(3)
+    if store is not None:
+        store.close()
