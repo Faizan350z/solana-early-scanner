@@ -10,6 +10,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 import entry_guard
 import auto_paper
+import recovery_paper
 
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 QUOTE_URL = "https://api.jup.ag/swap/v2/order"
@@ -118,6 +119,7 @@ class Store:
     def __init__(self, connection, postgres=False):
         self.connection, self.postgres = connection, postgres
         self.shadow = None
+        self.recovery = None
         self.execute("""CREATE TABLE IF NOT EXISTS paper_v1_positions (
             mint TEXT PRIMARY KEY, status TEXT NOT NULL, due DOUBLE PRECISION NOT NULL,
             score DOUBLE PRECISION NOT NULL, pnl BIGINT, payload TEXT NOT NULL)""")
@@ -147,7 +149,7 @@ class Store:
         self.connection.commit()
         return [json.loads(row[0]) for row in rows]
 
-    def save(self, data, notification=None, *, admit_shadow=False):
+    def save(self, data, notification=None, *, admit_shadow=False, admit_recovery_at=None):
         self.execute("""UPDATE paper_v1_positions SET status=?,due=?,pnl=?,payload=?
                     WHERE mint=?""", (data["status"], data["due"], data.get("pnl"),
                                      json.dumps(data), data["mint"]))
@@ -158,6 +160,13 @@ class Store:
         if admit_shadow and self.shadow is not None:
             self.shadow.admit(data)
         self.connection.commit()
+        if admit_recovery_at is not None and self.recovery is not None:
+            try:
+                self.recovery.admit(data,data["entry_decision"],admit_recovery_at)
+                self.connection.commit()
+            except Exception as exc:
+                self.connection.rollback()
+                print(f"Recovery admission unavailable: {type(exc).__name__}",flush=True)
 
     def summary(self, strategy=None):
         query = """SELECT status, COUNT(*), SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END)
@@ -241,11 +250,12 @@ def contract(data):
     return f"\nCA: {data['mint']}"
 
 
-def block_entry(store, data, decision):
+def block_entry(store, data, decision, *, now=None):
     data.update(status="entry_blocked", due=0, entry_decision=decision, strategy="guard_v1")
     store.save(data, (data["mint"] + ":guard", header(data, "ENTRY " + decision["status"]) +
                "; ".join(decision["reasons"]) +
-               "\nNo simulated purchase. Experimental entry filter." + contract(data)))
+               "\nNo simulated purchase. Experimental entry filter." + contract(data)),
+               admit_recovery_at=now)
 
 
 def process_position(store, quote, data, now, *, clock=time.time, guard=entry_guard.check_entry):
@@ -258,7 +268,7 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
         if stage == 0:
             decision = guard(data, clock=clock)
             if decision["status"] != "PASS":
-                block_entry(store, data, decision)
+                block_entry(store, data, decision, now=clock())
                 return
             data["entry_decision"] = decision
             data["strategy"] = "guard_v1"
@@ -276,7 +286,7 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
             reverse = quote.quote(data["mint"], USDC, out)
             decision = entry_guard.round_trip_gate(SIZE, reverse, EXTRA_COST)
             if decision["status"] != "PASS":
-                block_entry(store, data, decision)
+                block_entry(store, data, decision, now=clock())
                 return
             data["entry_round_trip_usdc"] = reverse
         measured = clock()
@@ -385,6 +395,13 @@ def worker_loop(env, cwd, stop):
                 if auto_paper.enabled(env):
                     store.shadow = auto_paper.Shadow(store)
                     print("Auto paper shadow V1 enabled (no real trades).", flush=True)
+                if recovery_paper.enabled(env):
+                    try:
+                        store.recovery=recovery_paper.Recovery(store)
+                        print("Recovery paper V1 enabled (bounded research only; no real trades).",flush=True)
+                    except Exception as exc:
+                        store.connection.rollback()
+                        print(f"Recovery experiment unavailable: {type(exc).__name__}",flush=True)
             ingest_spool(store, cwd)
             ready = store.due(time.time())
             # Preserve priority for existing baseline exits. Shadow uses the same
@@ -399,6 +416,13 @@ def worker_loop(env, cwd, stop):
                 entry = next((d for d in ready if d["status"] == "entry"), None)
                 if entry is not None:
                     process_position(store, quote, entry, time.time())
+            # Never schedule new research ahead of existing primary work.
+            if not stop.is_set() and store.recovery is not None:
+                try:
+                    store.recovery.process_one(quote,time.time(),quote_error=QuoteUnavailable)
+                except Exception as exc:
+                    store.connection.rollback()
+                    print(f"Recovery experiment action unavailable: {type(exc).__name__}",flush=True)
             row = store.next_message()
             if row and send_notification(env["DEV_TELEGRAM_BOT_TOKEN"], env["DEV_TELEGRAM_CHAT_ID"], row[1]):
                 store.sent(row[0])

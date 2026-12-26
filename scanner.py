@@ -30,12 +30,12 @@ MIN_PROFIT_POTENTIAL = 5.0
 MIN_POTENTIAL_COVERAGE = 90
 RUGCHECK_WORKERS = 3
 
-def get_json(url):
+def get_json(url, *, timeout=18):
     req = Request(url, headers={
         "User-Agent": "SolanaEarlyScanner/1.0",
         "Accept": "application/json"
     })
-    with urlopen(req, timeout=18) as response:
+    with urlopen(req, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 def send_telegram(message, *, token=None, chat_id=None):
@@ -81,11 +81,11 @@ def send_telegram(message, *, token=None, chat_id=None):
 
             time.sleep(2 * (attempt + 1))
 
-def rugcheck_report(mint):
+def rugcheck_report(mint, *, timeout=18):
     url = f"https://api.rugcheck.xyz/v1/tokens/{mint}/report"
 
     try:
-        report = get_json(url)
+        report = get_json(url) if timeout==18 else get_json(url,timeout=timeout)
 
         if not isinstance(report, dict) or not isinstance(report.get("token"), dict):
             return {"available": False}
