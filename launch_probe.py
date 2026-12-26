@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 # Pump public docs idl/pump.json: first account is mint for both instructions.
@@ -21,6 +22,27 @@ RESERVE_BYTES = 256_000
 MAX_MESSAGE = 1_000_000
 RETENTION = 48 * 3600
 MAX_POOLS = 12000
+MAX_SUPPORTED_TRANSACTION_VERSION = 1
+
+
+class RPCError(RuntimeError):
+    def __init__(self, code=None):
+        self.code = code if type(code) is int else None
+        super().__init__("RPC error")
+
+
+def error_code(exc):
+    code = getattr(exc,"code",None)
+    if type(code) is int:
+        return code
+    code = getattr(getattr(exc,"response",None),"status_code",None)
+    return code if type(code) is int else None
+
+
+def safe_error(exc):
+    # Never include exception text, provider messages, endpoint URLs or API keys.
+    code = error_code(exc)
+    return f"{type(exc).__name__} code={code}" if type(code) is int else type(exc).__name__
 
 
 def enabled(env):
@@ -165,27 +187,42 @@ def launch_line(match, now):
 def lookup(key,sig):
     url = "https://mainnet.helius-rpc.com/?" + urlencode({"api-key":key})
     req = Request(url,data=json.dumps({"jsonrpc":"2.0","id":1,"method":"getTransaction",
-                "params":[sig,{"encoding":"jsonParsed","commitment":"confirmed","maxSupportedTransactionVersion":0}]}).encode(),
+                "params":[sig,{"encoding":"jsonParsed","commitment":"confirmed","maxSupportedTransactionVersion":MAX_SUPPORTED_TRANSACTION_VERSION}]}).encode(),
                 headers={"Content-Type":"application/json"},method="POST")
     with urlopen(req,timeout=4) as response:
         data = json.loads(response.read(2_000_001))
+    if not isinstance(data,dict):
+        raise RPCError()
     if data.get("error"):
-        raise RuntimeError("RPC error")
+        error=data["error"]
+        raise RPCError(error.get("code") if isinstance(error,dict) else None)
     return data.get("result")
 
 
-def worker(env, path, stop, *, clock=time.time, rpc=lookup, connector=None):
+def worker(env, path, stop, *, clock=time.time, rpc=lookup, connector=None, health=None):
+    def update(state=None,event=None):
+        if health is not None:
+            health.discovery(state,event,clock())
     key = env.get("HELIUS_API_KEY","").strip()
     if not key:
+        update("missing Helius key")
         print("Early discovery disabled: Helius key unavailable.",flush=True)
         return
     if connector is None:
-        from websockets.sync.client import connect
-        connector = connect
+        try:
+            from websockets.sync.client import connect
+            connector = connect
+        except ImportError:
+            update("WebSocket dependency missing")
+            print("Early discovery disabled: WebSocket dependency missing.",flush=True)
+            return
     url = "wss://mainnet.helius-rpc.com/?" + urlencode({"api-key":key})
     print("Early discovery pilot enabled (Pump.fun confirmed launches; sampled, no real trades).",flush=True)
+    update("connecting")
     credit = 0
     day = None
+    rpc_not_before = 0
+    stream_backoff = 5
     last_lookup = -1e12
     seen = set()
     while not stop.is_set():
@@ -195,15 +232,18 @@ def worker(env, path, stop, *, clock=time.time, rpc=lookup, connector=None):
             if utc_day(now) != day:
                 day, credit, seen = utc_day(now), 0, set()
             if not lookup_budget_available(path,now):
+                update("daily lookup budget paused")
                 print("Early discovery daily lookup budget reached; paused.",flush=True)
                 stop.wait(300)
                 continue
             if credit < 1 and not reserve(path, now, "bytes", RESERVE_BYTES):
+                update("daily stream budget paused")
                 print("Early discovery daily stream budget reached; paused.",flush=True)
                 stop.wait(300)
                 continue
             if credit < 1:
                 credit += RESERVE_BYTES
+            update("connecting")
             with connector(url,open_timeout=5,close_timeout=1,max_size=MAX_MESSAGE,max_queue=16) as ws:
                 ws.send(json.dumps({"jsonrpc":"2.0","id":1,"method":"logsSubscribe",
                    "params":[{"mentions":[PROGRAM]},{"commitment":"confirmed"}]}))
@@ -218,6 +258,7 @@ def worker(env, path, stop, *, clock=time.time, rpc=lookup, connector=None):
                         credit += RESERVE_BYTES
                     if credit < MAX_MESSAGE:
                         credit = 0
+                        update("daily stream budget paused")
                         print("Early discovery daily stream budget reached; paused.",flush=True)
                         break
                     try:
@@ -226,28 +267,65 @@ def worker(env, path, stop, *, clock=time.time, rpc=lookup, connector=None):
                         continue
                     received = clock()
                     credit -= len(raw.encode("utf-8") if isinstance(raw,str) else raw)
-                    payload = json.loads(raw)
-                    if isinstance(payload,dict) and payload.get("error"):
-                        raise RuntimeError("subscription rejected")
-                    sig = candidate_signature(payload)
-                    if not sig or sig in seen or received-last_lookup<2:
+                    try:
+                        payload = json.loads(raw)
+                        if isinstance(payload,dict) and payload.get("error"):
+                            error=payload["error"]
+                            raise RPCError(error.get("code") if isinstance(error,dict) else None)
+                        sig = candidate_signature(payload)
+                    except (ValueError,TypeError,AttributeError):
+                        continue
+                    if isinstance(payload,dict) and payload.get("id")==1 and type(payload.get("result")) is int:
+                        update("stream subscribed")
+                    if sig:
+                        stream_backoff=5 # valid event proves the subscription is delivering
+                    if not sig or sig in seen or received-last_lookup<2 or received<rpc_not_before:
                         continue
                     if not reserve(path,received,"lookups",1):
+                        update("daily lookup budget paused")
                         print("Early discovery daily lookup budget reached; paused.",flush=True)
                         break
                     last_lookup = received
                     seen.add(sig)
                     if len(seen)>DAILY_LOOKUPS:
                         seen.clear()
-                    tx = rpc(key,sig)
-                    verified = clock()
-                    block_time = tx.get("blockTime") if isinstance(tx,dict) else None
-                    if not isinstance(block_time,(int,float)) or not 0<block_time<=verified+5:
-                        block_time = None
-                    for mint in create_mints(tx):
-                        save_launch(path,mint,sig,block_time,received,verified)
-                        print(f"Early launch observed: {mint} | Pump confirmed creation",flush=True)
+                    try:
+                        tx = rpc(key,sig)
+                        verified = clock()
+                        block_time = tx.get("blockTime") if isinstance(tx,dict) else None
+                        if not isinstance(block_time,(int,float)) or not 0<block_time<=verified+5:
+                            block_time = None
+                        if tx is None:
+                            update("stream live; lookup not yet available","lookup_errors")
+                            print("Early launch lookup returned no transaction; skipped.",flush=True)
+                            continue
+                        update("stream live")
+                        for mint in create_mints(tx):
+                            save_launch(path,mint,sig,block_time,received,verified)
+                            update("stream live","launches")
+                            print(f"Early launch observed: {mint} | Pump confirmed creation",flush=True)
+                    except Exception as exc:
+                        code=error_code(exc)
+                        if code in (401,403):
+                            update("RPC access denied; paused","lookup_errors")
+                            print(f"Early launch lookup access denied: {safe_error(exc)}; discovery stopped.",flush=True)
+                            return
+                        rate_limited=code in (429,-32005)
+                        if rate_limited:
+                            rpc_not_before=clock()+60
+                        update("stream live; RPC cooling down" if rate_limited else "stream live; lookup failed","lookup_errors")
+                        print(f"Early launch lookup failed: {safe_error(exc)}; "
+                              + ("RPC lookup paused 60s; stream retained." if rate_limited else "stream retained; skipping transaction."),flush=True)
         except Exception as exc:
-            # Do not print exceptions containing API-key URLs.
-            print(f"Early discovery unavailable: {type(exc).__name__}; retrying later.",flush=True)
-        stop.wait(60)
+            code=error_code(exc)
+            update("stream reconnecting","stream_errors")
+            if code in (401,403):
+                update("stream access denied; paused")
+                print(f"Early discovery stream access denied: {safe_error(exc)}; stopped.",flush=True)
+                return
+            delay=max(60,stream_backoff) if code in (429,-32005) else stream_backoff
+            print(f"Early discovery stream unavailable: {safe_error(exc)}; retry in {delay}s.",flush=True)
+            stop.wait(delay)
+            stream_backoff=min(120,stream_backoff*2)
+            continue
+        stop.wait(5)

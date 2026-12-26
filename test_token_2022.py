@@ -1,5 +1,5 @@
 import json
-from dev_tracker import rpc_call, extract_token_activity, encode_base58
+from dev_tracker import rpc_call, extract_token_activity, encode_base58, MAX_SUPPORTED_TRANSACTION_VERSION
 
 # Verified real mainnet transaction whose Solana Explorer logs show
 # Token-2022 InitializeMint2.
@@ -11,7 +11,7 @@ def main():
         "getTransaction",
         [SIGNATURE, {
             "encoding": "jsonParsed",
-            "maxSupportedTransactionVersion": 0
+            "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION
         }]
     )
     if not isinstance(tx, dict):
@@ -79,3 +79,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -7,6 +7,7 @@ from urllib.error import HTTPError, URLError
 
 RPC_URL = "https://api.mainnet.solana.com"
 MAX_TRANSACTIONS = 50
+MAX_SUPPORTED_TRANSACTION_VERSION = 1
 
 
 def rpc_call(method, params, *, timeout=20):
@@ -73,6 +74,8 @@ def extract_token_activity(tx, wallet, signature, date):
         instructions.extend((i, "inner") for i in group.get("instructions") or [])
     mints, accounts = {}, {}
     for instruction, source in instructions:
+        if not isinstance(instruction, dict):
+            continue
         program = instruction.get("programId")
         if program not in TOKEN_PROGRAMS:
             continue
@@ -193,7 +196,7 @@ def get_creator_history(wallet, *, max_transactions=MAX_TRANSACTIONS, rpc_timeou
                     signature,
                     {
                         "encoding": "jsonParsed",
-                        "maxSupportedTransactionVersion": 0
+                        "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION
                     }
                 ], timeout=rpc_timeout
             )
@@ -211,6 +214,11 @@ def get_creator_history(wallet, *, max_transactions=MAX_TRANSACTIONS, rpc_timeou
             continue
 
         if not isinstance(tx, dict):
+            continue
+        msg = (tx.get("transaction") or {}).get("message")
+        meta = tx.get("meta")
+        if not isinstance(msg, dict) or not isinstance(msg.get("instructions"), list) or not isinstance(meta, dict) or "err" not in meta:
+            print("Transaction lookup returned incomplete parsed data.")
             continue
 
         checked_transactions += 1
@@ -321,3 +329,4 @@ if __name__ == "__main__":
     except Exception as exc:
         print(f"Developer analysis failed: {exc}")
         sys.exit(1)
+

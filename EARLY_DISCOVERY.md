@@ -67,3 +67,26 @@ does not stop the existing scanner or paper tracker.
 
 Tests: python -m unittest discover -v. Unit tests use synthetic fixtures;
 live Helius/market behavior, resource usage and lead time remain unverified.
+
+## Reliability update
+
+The RPC requests now advertise transaction version 1 and retain parsed
+instruction validation. Unsupported/malformed responses are not counted
+as verified launches; live version-1 parsing still depends on the RPC.
+An individual transaction lookup failure is logged by sanitized class/code
+and skipped without reconnecting. Rate-limit codes pause new lookup requests
+for 60 seconds while the stream continues to consume its existing daily
+byte allowance. Access denial stops the discovery worker. Actual stream
+failures reconnect with bounded exponential backoff (from 5 to 120 seconds;
+at least 60 seconds for rate limits). No guarantee of gapless replay.
+The original market scanner backs off on failed runs from 60 to at most 300
+seconds and restores its usual cadence after success.
+
+The main Telegram bot sends a compact health report every 30 minutes,
+including successful/failed scans, last success, launch worker state,
+verified launch count, lookup/stream errors and paper-worker liveness.
+Counters reset at service restart; worker liveness does not certify DB or
+quote availability. Telegram delivery itself can fail. Set
+`HEALTH_TELEGRAM_ENABLED=false` to opt out. No new credentials and no extra
+market-data API request are required. The discovery pilot's existing byte
+and lookup limits, paper-trade model, and entry/exit rules are unchanged.

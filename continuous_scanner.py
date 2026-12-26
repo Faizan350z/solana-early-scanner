@@ -10,6 +10,7 @@ import time
 from threading import Event, Thread
 import paper_tracker
 import launch_probe
+import runtime_health
 
 ROOT = Path(__file__).resolve().parent
 QUEUE_NAMES = ("developer_queue.json", "whale_queue.json")
@@ -80,27 +81,38 @@ def main():
     paper_stop = Event()
     paper_thread = None
     discovery_thread = None
+    health = runtime_health.Health()
+    health_thread = None
+    consecutive_failures = 0
     if launch_probe.enabled(env):
         try:
             discovery_db = cwd / "early_discovery_v1.sqlite3"
             launch_probe.init_db(discovery_db)
             env["EARLY_DISCOVERY_DB"] = str(discovery_db.resolve())
             discovery_thread = Thread(target=launch_probe.worker,
-                args=(env, discovery_db, paper_stop), daemon=True, name="early-discovery")
+                args=(env, discovery_db, paper_stop), kwargs={"health":health}, daemon=True, name="early-discovery")
             discovery_thread.start()
         except Exception as exc:
             env["EARLY_DISCOVERY_ENABLED"] = "false"
+            health.discovery("initialization failed")
             print(f"Early discovery disabled: {type(exc).__name__}", flush=True)
     if paper_tracker.enabled(env):
         paper_thread = Thread(target=paper_tracker.worker_loop,
                               args=(env, cwd, paper_stop), daemon=True, name="paper-tracker")
         paper_thread.start()
+    if runtime_health.enabled(env):
+        health_thread = Thread(target=runtime_health.worker,
+                               args=(env,health,paper_thread,discovery_thread,paper_stop),
+                               daemon=True,name="scanner-health")
+        health_thread.start()
     with ThreadPoolExecutor(max_workers=1) as worker:
         try:
             while True:
                 started = time.monotonic()
                 pending = {job for job in pending if not job.done()}
                 ok = run_script("scanner.py", cwd, env, 150)
+                health.scan(ok)
+                consecutive_failures = 0 if ok else min(4,consecutive_failures+1)
                 if ok and env["DEV_TELEGRAM_ENABLED"] == "true":
                     snapshot = {name: (cwd/name).read_bytes() for name in QUEUE_NAMES
                                 if (cwd/name).is_file()}
@@ -109,7 +121,7 @@ def main():
                             pending.add(worker.submit(enrich, snapshot, env))
                         else:
                             print("Enrichment backlog full: supplemental checks skipped for this run; primary alerts unaffected.", flush=True)
-                interval = args.interval if ok else max(args.interval, 60)
+                interval = args.interval if ok else max(args.interval, min(300,60*2**(consecutive_failures-1)))
                 time.sleep(max(0, interval - (time.monotonic() - started)))
         except KeyboardInterrupt:
             print("Stopping continuous scanner; finishing pending enrichment.", flush=True)
@@ -119,6 +131,8 @@ def main():
                 paper_thread.join(timeout=5)
             if discovery_thread:
                 discovery_thread.join(timeout=5)
+            if health_thread:
+                health_thread.join(timeout=5)
 
 
 if __name__ == "__main__":
