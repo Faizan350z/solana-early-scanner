@@ -11,6 +11,9 @@ from urllib.parse import urlencode
 
 # Pump public docs idl/pump.json: first account is mint for both instructions.
 PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+# Pump IDL: both creation instructions use the same mint-authority PDA;
+# standard logsSubscribe can filter account mentions before sending traffic.
+CREATION_ACCOUNT = "TSLvdd1pWpHVjahSpsvCXUbgwsL3JAcvokwaKt1eokM"
 CREATE = {bytes([24,30,200,40,5,28,7,119]), bytes([214,144,76,236,95,139,49,180])}
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 ADDRESS = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}\Z")
@@ -18,6 +21,8 @@ SIGNATURE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{64,88}\Z")
 # Conservative sampling caps shared across restarts on the same work directory.
 DAILY_BYTES = 100_000_000
 DAILY_LOOKUPS = 300
+SLOT_SECONDS = 1800
+SLOTS_PER_DAY = 86400 // SLOT_SECONDS
 RESERVE_BYTES = 256_000
 MAX_MESSAGE = 1_000_000
 RETENTION = 48 * 3600
@@ -123,10 +128,34 @@ def utc_day(now):
     return datetime.fromtimestamp(now,timezone.utc).date().isoformat()
 
 
-def reserve(path, now, field, size):
-    if field not in ("bytes","lookups"):
+def paced_limit(now, maximum):
+    """Cumulative allowance released in UTC half-hour slots, with carryover."""
+    slot = int(now % 86400) // SLOT_SECONDS
+    return maximum * (slot + 1) // SLOTS_PER_DAY
+
+
+def next_slot(now):
+    return (int(now) // SLOT_SECONDS + 1) * SLOT_SECONDS
+
+
+def budget_snapshot(path, now):
+    with connect_db(path) as db:
+        row = db.execute("SELECT bytes,lookups FROM budget WHERE day=?",(utc_day(now),)).fetchone()
+    return {
+        "bytes": row["bytes"] if row else 0,
+        "lookups": row["lookups"] if row else 0,
+        "byte_allowance": paced_limit(now, DAILY_BYTES),
+        "lookup_allowance": paced_limit(now, DAILY_LOOKUPS),
+        "daily_bytes": DAILY_BYTES, "daily_lookups": DAILY_LOOKUPS,
+    }
+
+
+def reserve(path, now, field, size, *, paced=False):
+    if field not in ("bytes","lookups") or type(size) is not int or size <= 0:
         raise ValueError("invalid budget")
     maximum = DAILY_BYTES if field == "bytes" else DAILY_LOOKUPS
+    if paced:
+        maximum = paced_limit(now, maximum)
     with connect_db(path) as db:
         day = utc_day(now)
         db.execute("INSERT OR IGNORE INTO budget(day) VALUES(?)",(day,))
@@ -135,10 +164,27 @@ def reserve(path, now, field, size):
         return result.rowcount == 1
 
 
-def lookup_budget_available(path, now):
+def lookup_budget_available(path, now, *, paced=False):
+    limit = paced_limit(now, DAILY_LOOKUPS) if paced else DAILY_LOOKUPS
     with connect_db(path) as db:
         row = db.execute("SELECT lookups FROM budget WHERE day=?",(utc_day(now),)).fetchone()
-        return row is None or row["lookups"] < DAILY_LOOKUPS
+        return (row["lookups"] if row else 0) < limit
+
+
+def stream_reservation(credit):
+    return ((max(0, MAX_MESSAGE-credit)+RESERVE_BYTES-1)//RESERVE_BYTES)*RESERVE_BYTES
+
+
+def pause_until(path, now, field, needed):
+    """First future slot with room; next UTC day if none remains today."""
+    b = budget_snapshot(path, now)
+    maximum = DAILY_BYTES if field == "bytes" else DAILY_LOOKUPS
+    used = b[field]
+    midnight = (int(now)//86400+1)*86400
+    for future in range(next_slot(now), midnight, SLOT_SECONDS):
+        if used + needed <= paced_limit(future, maximum):
+            return future
+    return midnight
 
 
 def tidy(path, now):
@@ -217,7 +263,7 @@ def worker(env, path, stop, *, clock=time.time, rpc=lookup, connector=None, heal
             print("Early discovery disabled: WebSocket dependency missing.",flush=True)
             return
     url = "wss://mainnet.helius-rpc.com/?" + urlencode({"api-key":key})
-    print("Early discovery pilot enabled (Pump.fun confirmed launches; sampled, no real trades).",flush=True)
+    print("Early discovery V2 enabled (creation-account stream; paced budget; sampled, no real trades).",flush=True)
     update("connecting")
     credit = 0
     day = None
@@ -225,48 +271,61 @@ def worker(env, path, stop, *, clock=time.time, rpc=lookup, connector=None, heal
     stream_backoff = 5
     last_lookup = -1e12
     seen = set()
+    def pause(now, field, needed):
+        resume = pause_until(path,now,field,needed)
+        label = "stream" if field == "bytes" else "lookup"
+        stamp = datetime.fromtimestamp(resume,timezone.utc).strftime("%H:%M UTC")
+        update(f"{label} budget paced; next check {stamp}")
+        print(f"Early discovery {label} budget paced; next check {stamp}.",flush=True)
+        # Recheck at least at UTC rollover; interruptible on stop.
+        stop.wait(max(1,resume-now))
+
     while not stop.is_set():
         try:
             now = clock()
             tidy(path,now)
             if utc_day(now) != day:
                 day, credit, seen = utc_day(now), 0, set()
-            if not lookup_budget_available(path,now):
-                update("daily lookup budget paused")
-                print("Early discovery daily lookup budget reached; paused.",flush=True)
-                stop.wait(300)
+            if not lookup_budget_available(path,now,paced=True):
+                pause(now,"lookups",1)
                 continue
-            if credit < 1 and not reserve(path, now, "bytes", RESERVE_BYTES):
-                update("daily stream budget paused")
-                print("Early discovery daily stream budget reached; paused.",flush=True)
-                stop.wait(300)
+            needed = stream_reservation(credit)
+            if needed and not reserve(path,now,"bytes",needed,paced=True):
+                pause(now,"bytes",needed)
                 continue
-            if credit < 1:
-                credit += RESERVE_BYTES
+            credit += needed
             update("connecting")
-            with connector(url,open_timeout=5,close_timeout=1,max_size=MAX_MESSAGE,max_queue=16) as ws:
+            paused = None
+            with connector(url,open_timeout=5,close_timeout=1,max_size=MAX_MESSAGE,max_queue=4) as ws:
                 ws.send(json.dumps({"jsonrpc":"2.0","id":1,"method":"logsSubscribe",
-                   "params":[{"mentions":[PROGRAM]},{"commitment":"confirmed"}]}))
+                   "params":[{"mentions":[CREATION_ACCOUNT]},{"commitment":"confirmed"}]}))
                 while not stop.is_set():
-                    # Pre-reserve maximum possible message; charge actual bytes after receive.
+                    # Reserve full message headroom before any receive. Connections close
+                    # before sleeping. Previously reserved unused credit is not discarded.
                     now = clock()
                     if utc_day(now) != day:
                         break
-                    while credit < MAX_MESSAGE:
-                        if not reserve(path,now,"bytes",RESERVE_BYTES):
-                            break
-                        credit += RESERVE_BYTES
-                    if credit < MAX_MESSAGE:
-                        credit = 0
-                        update("daily stream budget paused")
-                        print("Early discovery daily stream budget reached; paused.",flush=True)
+                    if not lookup_budget_available(path,now,paced=True):
+                        paused = ("lookups",1)
                         break
+                    needed = stream_reservation(credit)
+                    if needed and not reserve(path,now,"bytes",needed,paced=True):
+                        paused = ("bytes",needed)
+                        break
+                    credit += needed
                     try:
                         raw = ws.recv(timeout=5)
                     except TimeoutError:
                         continue
+                    except Exception:
+                        # A failed/oversized receive can already have consumed bytes.
+                        # Conservatively spend reserved headroom before reconnecting.
+                        credit = max(0,credit-MAX_MESSAGE)
+                        raise
                     received = clock()
                     credit -= len(raw.encode("utf-8") if isinstance(raw,str) else raw)
+                    if utc_day(received) != day:
+                        break
                     try:
                         payload = json.loads(raw)
                         if isinstance(payload,dict) and payload.get("error"):
@@ -281,9 +340,8 @@ def worker(env, path, stop, *, clock=time.time, rpc=lookup, connector=None, heal
                         stream_backoff=5 # valid event proves the subscription is delivering
                     if not sig or sig in seen or received-last_lookup<2 or received<rpc_not_before:
                         continue
-                    if not reserve(path,received,"lookups",1):
-                        update("daily lookup budget paused")
-                        print("Early discovery daily lookup budget reached; paused.",flush=True)
+                    if not reserve(path,received,"lookups",1,paced=True):
+                        paused = ("lookups",1)
                         break
                     last_lookup = received
                     seen.add(sig)
@@ -316,6 +374,9 @@ def worker(env, path, stop, *, clock=time.time, rpc=lookup, connector=None, heal
                         update("stream live; RPC cooling down" if rate_limited else "stream live; lookup failed","lookup_errors")
                         print(f"Early launch lookup failed: {safe_error(exc)}; "
                               + ("RPC lookup paused 60s; stream retained." if rate_limited else "stream retained; skipping transaction."),flush=True)
+            if paused and not stop.is_set():
+                pause(clock(),*paused)
+                continue
         except Exception as exc:
             code=error_code(exc)
             update("stream reconnecting","stream_errors")

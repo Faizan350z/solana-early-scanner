@@ -34,3 +34,18 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(send.call_count,1)
         self.assertEqual(send.call_args.kwargs,{"token":"main","chat_id":"chat"})
         self.assertNotIn("main",send.call_args.args[0])
+
+    def test_budget_report_shows_local_reservations_and_allowances(self):
+        import tempfile
+        from pathlib import Path
+        import launch_probe as p
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            self.assertTrue(p.reserve(path,0,"bytes",1024000,paced=True))
+            self.assertTrue(p.reserve(path,0,"lookups",1,paced=True))
+            msg=h.report(h.Health(),None,None,now=0,discovery_db=path)
+            self.assertIn("Stream reserved: 1.02/100 MB (released 2.08)",msg)
+            self.assertIn("Lookup reserved: 1/300 (released 6)",msg)
+            self.assertIn("Local discovery budget: unavailable",
+                          h.report(h.Health(),None,None,now=0,discovery_db=path.with_name("missing.db")))
