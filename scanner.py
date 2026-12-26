@@ -368,6 +368,24 @@ def main():
         for item in payload.get("included", [])
     }
 
+    launch_matches = {}
+    discovery_path = os.environ.get("EARLY_DISCOVERY_DB")
+    if os.environ.get("EARLY_DISCOVERY_ENABLED", "").lower() == "true" and discovery_path:
+        try:
+            from launch_probe import observe_pools
+            observed = []
+            for pool in pools:
+                attrs = pool.get("attributes") or {}
+                try:
+                    created = datetime.fromisoformat(attrs["pool_created_at"].replace("Z","+00:00")).timestamp()
+                except (KeyError,AttributeError,ValueError,TypeError):
+                    created = None
+                pool_address = attrs.get("address") or pool.get("id","").removeprefix("solana_")
+                observed.append((pool_address,included_token_address(pool),created))
+            launch_matches = observe_pools(discovery_path,observed,now.timestamp())
+        except Exception as exc:
+            print(f"Early discovery comparison unavailable: {type(exc).__name__}",flush=True)
+
     for pool in pools:
         pool_id = pool.get("id", "")
         attrs = pool.get("attributes") or {}
@@ -496,11 +514,16 @@ def main():
                     price_text = format(float(c["price"]), ".8g")
                 except (ValueError, TypeError, OverflowError):
                     price_text = "unknown"
+                launch_summary = ""
+                if os.environ.get("EARLY_DISCOVERY_ENABLED", "").lower() == "true":
+                    from launch_probe import launch_line
+                    launch_summary = launch_line(launch_matches.get(pool_address), datetime.now(timezone.utc).timestamp()) + "\n"
                 message = (
                     "🔎 WATCHLIST — WAIT (entry not approved)\n"
                     f"{name} ({symbol}) | Age {alert_age}s\n"
                     f"OPPORTUNITY SCORE {potential:.1f}/10 (minimum {MIN_PROFIT_POTENTIAL:g}) | Early {c['score']}/100 | Coverage {rating['coverage']}%\n"
                     f"{security_label}\n"
+                    f"{launch_summary}"
                     f"Liquidity {fmt_usd(liq)} | 5m volume {fmt_usd(volume)}\n"
                     f"5m buys/sells {buys}/{sells} ({buys/max(sells, 1):.2f}x) | Price ${price_text}\n"
                     f"Discovered at {c['age']}s; trade/wallet checks pending.\n\n"

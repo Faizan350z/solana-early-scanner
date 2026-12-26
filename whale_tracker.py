@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 
 import scanner
 import smart_money
+import momentum
 
 WINDOW_MINUTES = 5
 MIN_LARGE_USD = 500
@@ -229,6 +230,11 @@ def main():
                 rows = fetch_trades(item["pool"])
                 result = summarize(rows, item["mint"], item["liquidity"],
                                    item.get("creator"), item.get("top_owners", []), watchlist)
+                if os.environ.get("EARLY_DISCOVERY_ENABLED", "").lower() == "true":
+                    try:
+                        result["momentum"] = momentum.summarize(rows,item["mint"])
+                    except Exception as exc:
+                        print(f"Momentum sample unavailable: {type(exc).__name__}",flush=True)
                 print(f"Trade API returned {len(rows)} rows; usable recent rows: {result['rows_checked']}.")
             except HTTPError as exc:
                 rate_limited = exc.code == 429
@@ -247,3 +253,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
