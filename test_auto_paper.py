@@ -1,0 +1,145 @@
+import json
+import sqlite3
+import unittest
+from unittest.mock import Mock
+import auto_paper as auto
+import auto_strategy as s
+import paper_tracker as paper
+
+NOW = 1_000
+MINT = "A"*32
+MINT2 = "B"*32
+
+
+def initial(mint=MINT):
+    return s.initial(mint, "Example", 1_000_000, NOW, 4_950_000)
+
+
+def baseline(mint=MINT, at=NOW):
+    return {"mint":mint,"name":"Example","pool":"P"*32,"score":7.9,"alert_at":at,
+            "entry_at":at,"entry_round_trip_usdc":4_950_000,"token_amount":1_000_000,
+            "stage":1,"status":"open","due":at+60,"samples":[],"strategy":"guard_v1"}
+
+
+class StrategyTests(unittest.TestCase):
+    def test_timed_exit_uses_later_quote(self):
+        state = initial()
+        self.assertEqual(state["due"], NOW+10)
+        self.assertIsNone(s.advance(state, 5_200_000, NOW+10))
+        self.assertEqual(s.advance(state, 5_300_000, NOW+60), "review")
+        self.assertEqual(s.advance(state, 5_250_000, NOW+180), "trigger")
+        self.assertEqual(state["trigger"],"HOLD_TIMER")
+        self.assertNotIn("pnl", state)
+        self.assertEqual(s.advance(state, 5_100_000, NOW+182),"closed")
+        self.assertEqual(state["pnl"],50_000)
+
+    def test_emergency_drop_and_stop(self):
+        state=initial()
+        self.assertEqual(s.advance(state,4_200_000,NOW+10),"trigger")
+        self.assertEqual(state["trigger"],"RAPID_DROP")
+        state=initial()
+        self.assertEqual(s.advance(state,4_500_000,NOW+25),"trigger")
+        self.assertEqual(state["trigger"],"STOP_LOSS")
+
+    def test_profit_and_trailing(self):
+        state=initial()
+        self.assertEqual(s.advance(state,6_600_000,NOW+10),"trigger")
+        self.assertEqual(state["trigger"],"TAKE_PROFIT")
+        state=initial()
+        self.assertIsNone(s.advance(state,6_200_000,NOW+10))
+        self.assertEqual(s.advance(state,5_550_000,NOW+30),"trigger")
+        self.assertEqual(state["trigger"],"TRAILING_EXIT")
+
+    def test_missing_quote_marks_unverified_not_loss(self):
+        state=initial()
+        self.assertEqual(s.advance(state,None,NOW+10),"missing")
+        self.assertEqual(s.advance(state,None,NOW+20),"trigger")
+        self.assertEqual(state["trigger"],"QUOTE_UNAVAILABLE")
+        self.assertIsNone(s.advance(state,None,NOW+25))
+        self.assertEqual(s.advance(state,1_000_000,NOW+51),"unavailable")
+        self.assertNotIn("pnl",state)
+
+    def test_conservative_risk_limits(self):
+        self.assertIsNone(s.admission(0,0,0))
+        self.assertIn("concurrent",s.admission(1,0,1))
+        self.assertIn("loss budget",s.admission(0,s.WORST_CASE,1))
+        self.assertIn("entry limit",s.admission(0,0,20))
+
+
+class ShadowTests(unittest.TestCase):
+    def setUp(self):
+        self.db=paper.Store(sqlite3.connect(":memory:"))
+        self.addCleanup(self.db.close)
+
+    def read(self,mint=MINT):
+        row=self.db.execute("SELECT payload FROM auto_shadow_v1 WHERE mint=?",(mint,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def enter(self,mint=MINT,at=NOW):
+        b=baseline(mint,at)
+        self.db.ingest(b)
+        self.db.save(b,admit_shadow=True)
+
+    def test_default_off_and_flag(self):
+        self.assertFalse(auto.enabled({}))
+        self.assertTrue(auto.enabled({"AUTO_PAPER_ENABLED":"true"}))
+        self.enter()
+        self.assertIsNone(self.db.shadow)
+        self.assertEqual(self.db.summary()["open"],1)
+
+    def test_shadow_does_not_change_baseline_and_limit_persists(self):
+        self.db.shadow=auto.Shadow(self.db)
+        self.enter()
+        self.enter(MINT2,NOW+1)
+        self.assertEqual(self.read()["status"],"open")
+        self.assertEqual(self.read(MINT2)["status"],"skipped")
+        self.assertEqual(self.db.summary()["open"],2)
+        # Simulated restart reconnects to same durable table.
+        self.db.shadow=auto.Shadow(self.db)
+        self.assertEqual(self.db.shadow.due_one(NOW+10)["mint"],MINT)
+        quote=Mock()
+        quote.quote.side_effect=[4_000_000,3_500_000]
+        self.db.shadow.process_one(quote,NOW+10,quote_error=paper.QuoteUnavailable,clock=lambda:NOW+10)
+        self.assertEqual(self.read()["status"],"exit_pending")
+        self.db.shadow.process_one(quote,NOW+12,quote_error=paper.QuoteUnavailable,clock=lambda:NOW+12)
+        self.assertEqual(self.read()["pnl"],-1_550_000)
+        self.assertEqual(self.db.summary()["open"],2)
+        self.assertEqual(quote.quote.call_args.args,(MINT,auto.USDC,1_000_000))
+
+    def test_expired_exit_never_backfills(self):
+        self.db.shadow=auto.Shadow(self.db)
+        self.enter()
+        quote=Mock()
+        quote.quote.return_value=4_000_000
+        self.db.shadow.process_one(quote,NOW+10,quote_error=paper.QuoteUnavailable,clock=lambda:NOW+10)
+        quote.reset_mock()
+        self.db.shadow.process_one(quote,NOW+41,quote_error=paper.QuoteUnavailable,clock=lambda:NOW+41)
+        quote.quote.assert_not_called()
+        self.assertEqual(self.read()["status"],"exit_unavailable")
+        self.assertNotIn("pnl",self.read())
+        self.enter(MINT2,NOW+42)
+        self.assertEqual(self.read(MINT2)["status"],"skipped")
+
+    def test_missed_monitoring_window_never_backfills(self):
+        self.db.shadow=auto.Shadow(self.db)
+        self.enter()
+        quote=Mock()
+        quote.quote.return_value=7_000_000
+        self.db.shadow.process_one(quote,NOW+400,quote_error=paper.QuoteUnavailable,clock=lambda:NOW+400)
+        self.assertEqual(self.read()["status"],"exit_unavailable")
+        self.assertNotIn("pnl",self.read())
+
+    def test_actual_entry_path_attaches_only_on_guard_approval(self):
+        self.db.shadow=auto.Shadow(self.db)
+        b=baseline()
+        self.db.ingest(b)
+        q=Mock()
+        q.quote.side_effect=[1_000_000,4_950_000]
+        paper.process_position(self.db,q,self.db.due(NOW)[0],NOW,clock=lambda:NOW,
+                               guard=lambda *a,**kw:{"status":"PASS"})
+        self.assertEqual(self.read()["status"],"open")
+        self.assertEqual(self.db.summary()["open"],1)
+
+
+if __name__=="__main__":
+    unittest.main()

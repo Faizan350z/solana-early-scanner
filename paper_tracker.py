@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 import entry_guard
+import auto_paper
 
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 QUOTE_URL = "https://api.jup.ag/swap/v2/order"
@@ -99,6 +100,7 @@ class Store:
     """PostgreSQL in production; SQLite interface for deterministic offline tests."""
     def __init__(self, connection, postgres=False):
         self.connection, self.postgres = connection, postgres
+        self.shadow = None
         self.execute("""CREATE TABLE IF NOT EXISTS paper_v1_positions (
             mint TEXT PRIMARY KEY, status TEXT NOT NULL, due DOUBLE PRECISION NOT NULL,
             score DOUBLE PRECISION NOT NULL, pnl BIGINT, payload TEXT NOT NULL)""")
@@ -128,7 +130,7 @@ class Store:
         self.connection.commit()
         return [json.loads(row[0]) for row in rows]
 
-    def save(self, data, notification=None):
+    def save(self, data, notification=None, *, admit_shadow=False):
         self.execute("""UPDATE paper_v1_positions SET status=?,due=?,pnl=?,payload=?
                     WHERE mint=?""", (data["status"], data["due"], data.get("pnl"),
                                      json.dumps(data), data["mint"]))
@@ -136,6 +138,8 @@ class Store:
             key, message = notification
             self.execute("""INSERT INTO paper_v1_outbox (id,message) VALUES (?,?)
                         ON CONFLICT(id) DO NOTHING""", (key, message))
+        if admit_shadow and self.shadow is not None:
+            self.shadow.admit(data)
         self.connection.commit()
 
     def summary(self, strategy=None):
@@ -157,7 +161,9 @@ class Store:
                 "blocked": counts.get("entry_blocked", (0, 0))[0]}
 
     def next_message(self):
-        row = self.execute("SELECT id,message FROM paper_v1_outbox ORDER BY id LIMIT 1").fetchone()
+        row = self.execute("""SELECT id,message FROM paper_v1_outbox ORDER BY
+                           CASE WHEN substr(id,length(id)-length(':auto:EXIT TRIGGER')+1) = ':auto:EXIT TRIGGER' OR substr(id,length(id)-length(':auto:EXIT UNVERIFIED')+1) = ':auto:EXIT UNVERIFIED'
+                                OR substr(id,length(id)-length(':auto:QUOTE WARNING')+1) = ':auto:QUOTE WARNING' THEN 0 ELSE 1 END,id LIMIT 1""").fetchone()
         self.connection.commit()
         return row
 
@@ -285,7 +291,7 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
         data.update(status="open", stage=1, token_amount=out, entry_at=measured, due=measured+60)
         store.save(data, (data["mint"] + ":approved", header(data, "GUARDED PAPER ENTRY") +
                    f"Immediate modeled round trip: {pnl_line(pnl_usdc(data['entry_round_trip_usdc']))}\n"
-                   "Pre-migration sales, linked funding and launch concentration remain unverified. Not a buy signal."))
+                   "Pre-migration sales, linked funding and launch concentration remain unverified. Not a buy signal."), admit_shadow=True)
         return
 
     pnl = pnl_usdc(out)
@@ -355,16 +361,23 @@ def worker_loop(env, cwd, stop):
             if store is None:
                 store = open_store(env["PAPER_DATABASE_URL"])
                 print("Paper tracker persistent database connected.", flush=True)
+                if auto_paper.enabled(env):
+                    store.shadow = auto_paper.Shadow(store)
+                    print("Auto paper shadow V1 enabled (no real trades).", flush=True)
             ingest_spool(store, cwd)
-            new_entry_checked = False
-            for data in store.due(time.time()):
-                if stop.is_set():
+            ready = store.due(time.time())
+            # Preserve priority for existing baseline exits. Shadow uses the same
+            # quote limiter, then at most one new baseline entry per cycle.
+            for data in ready:
+                if stop.is_set() or data["status"] == "entry":
                     break
-                if data["status"] == "entry":
-                    if new_entry_checked:
-                        break
-                    new_entry_checked = True
                 process_position(store, quote, data, time.time())
+            if not stop.is_set() and store.shadow is not None:
+                store.shadow.process_one(quote, time.time(), quote_error=QuoteUnavailable)
+            if not stop.is_set():
+                entry = next((d for d in ready if d["status"] == "entry"), None)
+                if entry is not None:
+                    process_position(store, quote, entry, time.time())
             row = store.next_message()
             if row and send_notification(env["DEV_TELEGRAM_BOT_TOKEN"], env["DEV_TELEGRAM_CHAT_ID"], row[1]):
                 store.sent(row[0])
