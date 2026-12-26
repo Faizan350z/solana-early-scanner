@@ -9,6 +9,7 @@ import tempfile
 import time
 from threading import Event, Thread
 import paper_tracker
+import launch_probe
 
 ROOT = Path(__file__).resolve().parent
 QUEUE_NAMES = ("developer_queue.json", "whale_queue.json")
@@ -78,6 +79,18 @@ def main():
     pending = set()
     paper_stop = Event()
     paper_thread = None
+    discovery_thread = None
+    if launch_probe.enabled(env):
+        try:
+            discovery_db = cwd / "early_discovery_v1.sqlite3"
+            launch_probe.init_db(discovery_db)
+            env["EARLY_DISCOVERY_DB"] = str(discovery_db.resolve())
+            discovery_thread = Thread(target=launch_probe.worker,
+                args=(env, discovery_db, paper_stop), daemon=True, name="early-discovery")
+            discovery_thread.start()
+        except Exception as exc:
+            env["EARLY_DISCOVERY_ENABLED"] = "false"
+            print(f"Early discovery disabled: {type(exc).__name__}", flush=True)
     if paper_tracker.enabled(env):
         paper_thread = Thread(target=paper_tracker.worker_loop,
                               args=(env, cwd, paper_stop), daemon=True, name="paper-tracker")
@@ -104,8 +117,11 @@ def main():
             paper_stop.set()
             if paper_thread:
                 paper_thread.join(timeout=5)
+            if discovery_thread:
+                discovery_thread.join(timeout=5)
 
 
 if __name__ == "__main__":
     main()
+
 

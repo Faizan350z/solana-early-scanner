@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from profit_potential import score_potential, risk_explanations
+import momentum
 
 SAMPLE_LIMIT = 5
 RPC_TIMEOUT = 3
@@ -42,6 +43,8 @@ def format_followup_verbose(mint, creator, history, *, name=None, symbol=None, p
         lines.append("⚪ Unknown: " + ", ".join(rating["missing"]) +
                      ". These checks were not verified and earned no score credit.")
     lines.append(f"Full security report: https://rugcheck.xyz/tokens/{mint}")
+    if os.environ.get("EARLY_DISCOVERY_ENABLED", "").lower() == "true":
+        lines.append(momentum.format_summary((trades or {}).get("momentum")))
     if trades and trades.get("rows_checked"):
         lines.extend(["🐋 LARGE-TRADE SAMPLE",
                       f"Large buys/sells: {trades['large_buys']} / {trades['large_sells']}",
@@ -167,6 +170,8 @@ def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_
     lines = [f"👤 DEV / WHALES — {status}",
              f"{clean_label(name, 'Unknown', 80)} ({clean_label(symbol, '?', 20)}){age}",
              f"Opportunity {score_text} | Coverage {rating['coverage']}%"]
+    if os.environ.get("EARLY_DISCOVERY_ENABLED", "").lower() == "true":
+        lines.append(momentum.format_summary((trades or {}).get("momentum")))
     notes = risk_explanations(metrics, security, trades, market)
     if rating["flags"]:
         lines.append("⚠️ Serious reported risk — score capped at 3/10.")
