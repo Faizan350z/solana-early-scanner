@@ -11,8 +11,8 @@ MINT = "A"*32
 MINT2 = "B"*32
 
 
-def initial(mint=MINT):
-    return s.initial(mint, "Example", 1_000_000, NOW, 4_950_000)
+def initial(mint=MINT, policy=s.POLICY):
+    return s.initial(mint, "Example", 1_000_000, NOW, 4_950_000, policy)
 
 
 def baseline(mint=MINT, at=NOW):
@@ -45,13 +45,13 @@ class StrategyTests(unittest.TestCase):
         state=initial()
         self.assertEqual(s.advance(state,7_100_000,NOW+10),"trigger")
         self.assertEqual(state["trigger"],"TAKE_PROFIT")
-        state=initial()
+        state=initial(policy=s.Policy(take_profit_bps=4000))
         self.assertIsNone(s.advance(state,6_200_000,NOW+10))
         self.assertEqual(s.advance(state,5_550_000,NOW+30),"trigger")
         self.assertEqual(state["trigger"],"TRAILING_EXIT")
 
     def test_seven_dollar_target_after_costs(self):
-        state=initial()
+        state=initial(policy=s.Policy(take_profit_bps=4000))
         # 7.049999 before extra costs misses by one atomic USDC;
         # 7.05 reaches exactly +40% net.
         self.assertIsNone(s.advance(state,7_049_999,NOW+10))
@@ -60,11 +60,19 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(s.advance(state,7_030_000,NOW+22),"closed")
         self.assertEqual(state["net_return"],6_980_000)
         self.assertFalse(state["target_reached"])
-        state=initial()
+        state=initial(policy=s.Policy(take_profit_bps=4000))
         self.assertEqual(s.advance(state,7_050_000,NOW+10),"trigger")
         self.assertEqual(s.advance(state,7_050_000,NOW+12),"closed")
         self.assertEqual(state["pnl"],2_000_000)
         self.assertTrue(state["target_reached"])
+
+    def test_primary_net_target_includes_costs(self):
+        state=initial()
+        self.assertEqual(state["target_net_return"],5_750_000)
+        self.assertIsNone(s.advance(state,5_799_999,NOW+10))
+        self.assertEqual(s.advance(state,5_800_000,NOW+20),"trigger")
+        self.assertEqual(s.advance(state,5_800_000,NOW+21),"closed")
+        self.assertEqual(state["pnl"],750_000)
 
     def test_quote_fees_are_metadata_only(self):
         info={"inputMint":paper.USDC,"outputMint":MINT,"inAmount":str(paper.SIZE),
@@ -129,6 +137,58 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(self.read()["pnl"],-1_550_000)
         self.assertEqual(self.db.summary()["open"],2)
         self.assertEqual(quote.quote.call_args.args,(MINT,auto.USDC,1_000_000))
+
+    def test_parallel_targets_use_shared_quotes_and_continue_after_primary(self):
+        self.db.shadow=auto.Shadow(self.db)
+        self.enter()
+        quote=Mock()
+        # 10% crosses on first scheduled observation, primary and 20% on second,
+        # 40% later. Each exit must use a second, fresh quote.
+        values=[5_560_000,5_550_000,6_060_000,6_050_000,7_060_000,7_050_000]
+        times=[10,11,20,21,30,31]
+        quote.quote.side_effect=values
+        for t in times[:4]:
+            self.assertTrue(self.db.shadow.process_one(quote,NOW+t,
+                quote_error=paper.QuoteUnavailable,clock=lambda:NOW+t))
+        state=self.read()
+        self.assertEqual(state["pnl"],1_000_000)
+        self.assertEqual(state["comparisons"]["1000"]["pnl"],500_000)
+        self.assertEqual(state["comparisons"]["2000"]["pnl"],1_000_000)
+        self.assertEqual(state["comparisons"]["4000"]["status"],"open")
+        self.assertEqual(self.db.execute("SELECT status FROM auto_shadow_v1 WHERE mint=?",(MINT,)).fetchone()[0],"open")
+        self.enter(MINT2,NOW+22)
+        self.assertEqual(self.read(MINT2)["status"],"skipped")
+        self.db.shadow=auto.Shadow(self.db) # durable restart before 40% exit
+        for t in times[4:]:
+            self.assertTrue(self.db.shadow.process_one(quote,NOW+t,
+                quote_error=paper.QuoteUnavailable,clock=lambda:NOW+t))
+        self.assertEqual(quote.quote.call_count,6)
+        self.assertEqual(self.read()["comparisons"]["4000"]["pnl"],2_000_000)
+        self.assertIsNone(self.db.shadow.due_one(NOW+100))
+        message=self.db.execute("SELECT message FROM paper_v1_outbox WHERE id=?",
+                               (MINT+":auto:TARGET COMPARISON",)).fetchone()[0]
+        self.assertIn("1 fully quoted groups; 0 incomplete",message)
+        self.assertIn("+40%: +2.000 USDC",message)
+        for target in ("+10%","+15%","+20%","+40%"):
+            self.assertIn(target,message)
+
+    def test_comparison_missing_exit_is_not_fabricated(self):
+        self.db.shadow=auto.Shadow(self.db)
+        self.enter()
+        quote=Mock()
+        quote.quote.side_effect=[5_800_000,5_800_000]
+        for t in (10,11,400):
+            self.db.shadow.process_one(quote,NOW+t,quote_error=paper.QuoteUnavailable,clock=lambda:NOW+t)
+        state=self.read()
+        self.assertEqual(state["pnl"],750_000)
+        self.assertEqual(state["comparisons"]["2000"]["status"],"exit_unavailable")
+        self.assertNotIn("pnl",state["comparisons"]["2000"])
+        self.assertEqual(quote.quote.call_count,2)
+        self.assertIsNone(self.db.shadow.due_one(NOW+401))
+        message=self.db.execute("SELECT message FROM paper_v1_outbox WHERE id=?",
+                               (MINT+":auto:TARGET COMPARISON",)).fetchone()[0]
+        self.assertIn("0 fully quoted groups; 1 incomplete",message)
+        self.assertIn("UNVERIFIED",message)
 
     def test_expired_exit_never_backfills(self):
         self.db.shadow=auto.Shadow(self.db)

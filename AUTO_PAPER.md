@@ -26,7 +26,8 @@ the existing guard and its two Jupiter order *quotes*.
 | Planned holding period | 3 minutes |
 | Quote check target | 10 seconds |
 | Net loss trigger | -10% |
-| Net profit trigger | +40% (7 USDC net returned) |
+| Primary net profit trigger | +15% (5.75 USDC net returned) |
+| Parallel virtual targets | +10%, +20%, +40% |
 | Trailing trigger | 10% off highest exit quote, after +15% net |
 | Emergency rapid drop | 12% quote drop within 20 seconds |
 | Consecutive missing quotes | 2 -> exit intent |
@@ -42,23 +43,36 @@ The reported fee basis points and available lamport fee estimates are retained
 as quote metadata, not converted into actual wallet costs. The no-wallet model
 cannot verify the user's fee payer, actual network/priority/rent costs or failed
 transactions. The extra costs are assumptions, not an exact fee forecast.
-The net proceeds target is 7 USDC on a 5 USDC swap input (2 USDC net profit).
-A conservative exit quote of at least 7.05 USDC therefore triggers take-profit.
+The four targets are alternatives for the same 5 USDC swap input:
+
+| Net profit target | Net returned | Conservative exit quote required |
+|---|---:|---:|
+| +10% | 5.50 | 5.55 |
+| +15% (primary) | 5.75 | 5.80 |
+| +20% | 6.00 | 6.05 |
+| +40% | 7.00 | 7.05 |
+
+Each alternative uses the same guarded entry, token amount, extra fee model
+and exit-risk policy. Regular observations are shared. Due alternatives share
+one new quote per tick; additional exit-confirmation ticks may be needed,
+but do not change other alternatives' scheduled observation times.
 A subsequent quote can fall below the target; that result is recorded as
 target not reached and the exit still proceeds in the simulation. Timer and
 risk exits override the target, so it is not a guaranteed minimum payout. A risk limit counts negative closed results, charges
 unverified exits at full modeled exposure *for budget purposes only*, and
-reserves 5.05 USDC per open or newly admitted position. Positive results cannot
+reserves 5.05 USDC per open or newly admitted group until every alternative
+finishes. Only the primary +15% result counts toward the budget, attributed
+to the UTC day of group completion, not four separate positions. Positive results cannot
 offset realized gross losses in this budget. It intentionally blocks a new entry
 if the possible modeled loss would exceed the budget; this is not a guarantee
-of actual risk or future results. A single position is the free-first default.
+of actual risk or future results. A single comparison group is the free-first default.
 
 The shadow does **not** close at the trigger quote: it requests another quote
 at least a second after an exit intent. The second quote may be worse.
 When there is no timely second quote, PnL remains unknown; no synthetic fill,
 stop-loss guarantee, or zero-dollar valuation is inserted. A missed monitoring
 window also yields an unverified exit. Timing is best-effort, not a latency
-guarantee. Both strategies share the single existing quote client/rate limiter.
+guarantee. The baseline and comparison group share the single existing quote client/rate limiter.
 Due original paper exits are checked first, then one shadow observation, then
 one new candidate; network delays and other tasks can delay 10-second sampling.
 Telegram messages use the existing persistent outbox; delivery can lag.
@@ -66,9 +80,23 @@ Telegram messages use the existing persistent outbox; delivery can lag.
 ## Comparison
 
 `auto_shadow_v1` stores each shadow admission/skip and outcome, observations,
-trigger, due time, and estimated PnL. It can be joined by mint to
+trigger, due time, and estimated PnL. The primary is stored at the top level
+of the JSON payload; the other three targets are in its `comparisons` object
+keyed by target basis points. SQL status/due represent the whole group until
+all variants finish, then the primary's terminal status/PnL. The group remains
+scheduled even if the primary exits early. Primary exit alerts continue as
+before, followed by a single Telegram TARGET COMPARISON message after all
+four alternatives finish. It includes estimated returns, exit reasons,
+and UTC entry-day cumulative net PnL on groups with all four exits verified.
+Incomplete groups are counted separately, not assigned zero profit or loss;
+matched totals may be optimistic if missing quotes coincide with crashes.
+Legacy single-target rows are not included in matched totals. The table
+can be joined by mint to
 `paper_v1_positions` to compare the same admitted entries against the unchanged
 5-minute baseline, keeping unresolved exits and skipped entries visible.
 Only compare matched entries, and don't treat positive quote outcomes as fills.
+No automatic selection of a winning target is implemented. Assess sample
+size, negative outcomes, unverified exits and fees before choosing any rule;
+a positive matched total does not justify live trading.
 
 Run all offline tests: `python -m unittest discover -v`.
