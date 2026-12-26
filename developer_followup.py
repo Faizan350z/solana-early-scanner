@@ -15,7 +15,7 @@ def clean_label(value, fallback, limit):
     return " ".join(str(value or fallback).split())[:limit]
 
 
-def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_seconds=None, market=None, metrics=None, security=None, trades=None, history_status=None):
+def format_followup_verbose(mint, creator, history, *, name=None, symbol=None, pool_age_seconds=None, market=None, metrics=None, security=None, trades=None, history_status=None):
     lines = ["👤 DEVELOPER HISTORY — NEWLY DETECTED POOL",
              f"Token: {clean_label(name, 'Unknown', 80)} ({clean_label(symbol, '?', 20)})",
              f"CA: {mint}", f"🚀 OPEN IN FOMO: {fomo_link(mint)}"]
@@ -148,6 +148,82 @@ def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_
             break
         kept.append(line)
     return "\n\n".join(kept + [omitted, footer])
+
+
+def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_seconds=None,
+                    market=None, metrics=None, security=None, trades=None, history_status=None,
+                    verbose=None):
+    if verbose is None:
+        verbose = os.environ.get("TELEGRAM_VERBOSE_ALERTS", "").lower() == "true"
+    if verbose:
+        return format_followup_verbose(mint, creator, history, name=name, symbol=symbol,
+             pool_age_seconds=pool_age_seconds, market=market, metrics=metrics, security=security,
+             trades=trades, history_status=history_status)
+    rating = score_potential(metrics, security, trades)
+    score = rating["score"]
+    score_text = f"{score:.1f}/10" if score is not None else "UNRATED"
+    status = "RISK FLAGGED" if rating["flags"] else "REVIEW — not entry approval"
+    age = f" | Pool discovery {pool_age_seconds}s" if isinstance(pool_age_seconds, int) else ""
+    lines = [f"👤 DEV / WHALES — {status}",
+             f"{clean_label(name, 'Unknown', 80)} ({clean_label(symbol, '?', 20)}){age}",
+             f"Opportunity {score_text} | Coverage {rating['coverage']}%"]
+    notes = risk_explanations(metrics, security, trades, market)
+    if rating["flags"]:
+        lines.append("⚠️ Serious reported risk — score capped at 3/10.")
+    if notes:
+        lines.extend(notes)
+    else:
+        lines.append("No specific risk identified in available checks; safety not established.")
+    if rating["missing"]:
+        lines.append("Unknown: " + ", ".join(rating["missing"]))
+    if isinstance(market, dict) and market.get("rows_checked"):
+        lines.append(f"Creator sampled buys/sells: {fmt_usd(market.get('buy_usd'))} / {fmt_usd(market.get('sell_usd'))}")
+    else:
+        lines.append("Creator sampled trades: UNKNOWN")
+    if trades and trades.get("rows_checked"):
+        lines.extend([f"Large buys/sells: {trades['large_buys']}/{trades['large_sells']} | Volume {fmt_usd(trades['buy_usd'])}/{fmt_usd(trades['sell_usd'])}",
+                      f"Net sampled flow: {fmt_usd(trades['buy_usd']-trades['sell_usd'])} | {trades['rows_checked']} rows (not full activity)"])
+        if trades.get("watchlist_size"):
+            lines.append(f"Watched wallets: {fmt_usd(trades['watch_buy_usd'])}/{fmt_usd(trades['watch_sell_usd'])} buys/sells")
+    else:
+        lines.append("Large-trade sample: UNKNOWN")
+    wallets = (trades or {}).get("wallet_history") or []
+    if wallets:
+        lines.append(f"Historically profitable samples: {sum(bool(w.get('qualifies')) for w in wallets)}/{len(wallets)} wallets (sampled SOL cash-flow, not full wallet profit)")
+        for w in wallets:
+            label = w["wallet"][:6] + "…" + w["wallet"][-4:]
+            status = "Qualified sample" if w.get("qualifies") else "Unverified"
+            lines.append(f"{status} {label}: buys/sells {fmt_usd(w['buy_usd'])}/{fmt_usd(w['sell_usd'])}; prior closed cycles {w['closed']}")
+    else:
+        lines.append("Historical wallet profitability: UNKNOWN")
+    related = set()
+    if history is None:
+        lines.append("Creator history: " + (history_status or "UNKNOWN — no history available"))
+    else:
+        checked = history["transactions_checked"]
+        related = {d["mint_address"] for d in history["mint_details"] if d["mint_address"] != mint} if checked else set()
+        state = "checked" if history["history_complete"] else "INCOMPLETE"
+        if history["rate_limited"]:
+            state += " (rate limited)"
+        lines.append(f"Creator history: {checked}/{history['transactions_found']} tx | {state} | Failed {history['failed_transactions']}")
+        lines.append(f"Other mint initializations: {len(related)} (not confirmed launches)" if checked else "Other mint activity: UNKNOWN")
+    footer = [f"CA: {mint}", f"FOMO: {fomo_link(mint)}", f"RugCheck: https://rugcheck.xyz/tokens/{mint}"]
+    if creator:
+        footer.append(f"Creator: https://solscan.io/account/{creator}")
+    else:
+        footer.append("Creator: UNKNOWN")
+    for other in sorted(related)[:3]:
+        if re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", other):
+            footer.append(f"Other observed mint: {fomo_link(other)}")
+    footer.append("Limited samples; not a safety guarantee, prediction or buy signal.")
+    omitted = "Additional details omitted; see linked reports."
+    kept = []
+    for line in lines:
+        if len("\n".join(kept + [line, omitted] + footer).encode("utf-16-le"))//2 > 3900:
+            kept.append(omitted)
+            break
+        kept.append(line)
+    return "\n".join(kept + [""] + footer)
 
 
 def developer_credentials():

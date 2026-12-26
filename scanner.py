@@ -477,34 +477,39 @@ def main():
                     rejected += 1
                     print(f"Filtered {mint}: pool too old by alert time ({alert_age}s)")
                     continue
-                name, symbol, pool_address = c["name"], c["symbol"], c["pool_address"]
+                name, symbol, pool_address = (" ".join(str(c["name"]).split())[:80],
+                                              " ".join(str(c["symbol"]).split())[:20], c["pool_address"])
                 liq, volume, buys, sells = (metrics[k] for k in ("liquidity", "volume", "buys", "sells"))
                 rugcheck_text = format_rugcheck(mint, check)
                 creator = check.get("creator")
                 if not isinstance(creator, str) or not creator.strip():
                     creator = None
+                # Lead with entry status, scores and market data. Avoid long
+                # decimal strings and double spacing; keep full risk lines/links.
+                risk_lines = rugcheck_text.splitlines()
+                security_label = next((line for line in risk_lines if "CLASSIFICATION:" in line),
+                                      "🛡️ Security report unavailable")
+                details = "\n".join(line for line in risk_lines if line and
+                                    line != security_label and line != "🛡️ RUGCHECK SECURITY CHECK"
+                                    and not line.startswith("Based only on"))
+                try:
+                    price_text = format(float(c["price"]), ".8g")
+                except (ValueError, TypeError, OverflowError):
+                    price_text = "unknown"
                 message = (
-                    "🔎 SOLANA NEW-POOL WATCHLIST\n"
-                    "NOT a buy signal — manual checks required\n\n"
-                    f"Token: {name} ({symbol})\n\n"
-                    f"CA: {mint}\n\n"
-                    f"⭐ EARLY TOKEN SCORE: {c['score']}/100\n"
-                    f"📊 OPPORTUNITY SCORE: {potential:.1f}/10 (minimum {MIN_PROFIT_POTENTIAL:g})\n"
-                    f"Input coverage: {rating['coverage']}% — not a win probability.\n"
-                    "Unbacktested market/security heuristic; entry not approved. Trade-flow and wallet checks follow separately.\n\n"
-                    f"🚀 OPEN IN FOMO:\n{fomo_link(mint)}\n\n"
-                    "📊 MARKET SNAPSHOT\n\n"
-                    f"Pool age at discovery: {c['age']}s | At alert: {alert_age}s\n"
-                    f"Liquidity: {fmt_usd(liq)}\n\n"
-                    f"5m buys/sells: {buys}/{sells} (ratio {buys/max(sells, 1):.2f})\n\n"
-                    f"5m volume: {fmt_usd(volume)}\n\n"
-                    f"Price: ${c['price']}\n\n"
-                    f"{rugcheck_text.replace(chr(10), chr(10)*2)}\n\n"
-                    "🔗 INDEPENDENT CHECKS\n\n"
-                    f"GeckoTerminal: https://www.geckoterminal.com/solana/pools/{pool_address}\n\n"
-                    f"RugCheck: https://rugcheck.xyz/tokens/{mint}\n\n"
-                    f"Solscan: https://solscan.io/token/{mint}\n\n"
-                    "Never connect your wallet to a scanner or share your seed phrase."
+                    "🔎 WATCHLIST — WAIT (entry not approved)\n"
+                    f"{name} ({symbol}) | Age {alert_age}s\n"
+                    f"OPPORTUNITY SCORE {potential:.1f}/10 (minimum {MIN_PROFIT_POTENTIAL:g}) | Early {c['score']}/100 | Coverage {rating['coverage']}%\n"
+                    f"{security_label}\n"
+                    f"Liquidity {fmt_usd(liq)} | 5m volume {fmt_usd(volume)}\n"
+                    f"5m buys/sells {buys}/{sells} ({buys/max(sells, 1):.2f}x) | Price ${price_text}\n"
+                    f"Discovered at {c['age']}s; trade/wallet checks pending.\n\n"
+                    f"CA: {mint}\nFOMO: {fomo_link(mint)}\n\n"
+                    f"🛡️ RUGCHECK SECURITY CHECK\n{details}\n\n"
+                    f"GeckoTerminal: https://www.geckoterminal.com/solana/pools/{pool_address}\n"
+                    f"RugCheck: https://rugcheck.xyz/tokens/{mint}\n"
+                    f"Solscan: https://solscan.io/token/{mint}\n"
+                    "Unbacktested score, not a win probability or buy signal. Never share your seed phrase."
                 )
                 send_telegram(message)
                 if os.environ.get("PAPER_TRACKER_ENABLED", "").lower() == "true":

@@ -223,10 +223,8 @@ def format_stats(stats, strategy=None):
     entered = closed + stats["no_exit"]
     reported = f"{100*wins/closed:.1f}%" if closed else "N/A"
     conservative = f"{100*wins/entered:.1f}%" if entered else "N/A"
-    return (f"📊 Recorded outcomes: {closed} quotable exits | {wins} positive | "
-            f"{closed-wins} non-positive\n"
-            f"Resolved-only simulated win rate: {reported}\n"
-            f"Confirmed positive / all finished entries: {conservative}\n"
+    return (f"📊 History: {wins}/{closed} positive quoted exits ({reported})\n"
+            f"Positive / all finished entries: {conservative}\n"
             f"No exit quote: {stats['no_exit']} | No entry quote: {stats['no_entry']}\n"
             f"Entry gate blocked: {stats.get('blocked', 0)} | Still tracking: {stats['open'] + stats['pending']}\n" +
             (f"Strategy: {strategy}\n" if strategy else "Totals include legacy and guarded strategy outcomes.\n") +
@@ -236,15 +234,18 @@ def format_stats(stats, strategy=None):
 def header(data, label):
     return (f"🧪 PAPER TRACKER — {label}\n"
             f"Token: {data['name']} | Score: {data['score']:.1f}/10\n"
-            f"CA: {data['mint']}\n"
             f"5 USDC simulation | No real trade\n")
+
+
+def contract(data):
+    return f"\nCA: {data['mint']}"
 
 
 def block_entry(store, data, decision):
     data.update(status="entry_blocked", due=0, entry_decision=decision, strategy="guard_v1")
     store.save(data, (data["mint"] + ":guard", header(data, "ENTRY " + decision["status"]) +
                "; ".join(decision["reasons"]) +
-               "\nNo simulated purchase. Experimental entry filter."))
+               "\nNo simulated purchase. Experimental entry filter." + contract(data)))
 
 
 def process_position(store, quote, data, now, *, clock=time.time, guard=entry_guard.check_entry):
@@ -291,7 +292,7 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
         if stage == 0:
             data.update(status="entry_unavailable", due=0)
             store.save(data, (data["mint"] + ":entry-none", header(data, "NO ENTRY QUOTE") +
-                       f"{reason}. No simulated entry; not counted as a trade."))
+                       f"{reason}. No simulated entry; not counted as a trade." + contract(data)))
         elif stage == HORIZON // 60:
             data.update(status="exit_unavailable", due=0)
             strategy = data.get("strategy", "legacy")
@@ -300,7 +301,7 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
             stats["open"] -= 1
             store.save(data, (data["mint"] + ":final-none", header(data, "NO FIVE-MINUTE EXIT QUOTE") +
                        f"{reason}. Exit unverified; not treated as a confirmed profit or realized loss.\n" +
-                       format_stats(stats, strategy)))
+                       format_stats(stats, strategy) + contract(data)))
         else:
             data["samples"].append({"minute": stage, "unavailable": reason})
             data.update(stage=stage+1, due=data["entry_at"]+(stage+1)*60)
@@ -311,7 +312,8 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
         data.update(status="open", stage=1, token_amount=out, entry_at=measured, due=measured+60)
         store.save(data, (data["mint"] + ":approved", header(data, "GUARDED PAPER ENTRY") +
                    f"Immediate modeled round trip: {pnl_line(pnl_usdc(data['entry_round_trip_usdc']))}\n"
-                   "Pre-migration sales, linked funding and launch concentration remain unverified. Not a buy signal."), admit_shadow=True)
+                   "Next review: 1 min | Baseline exit: 5 min\n"
+                   "Pre-migration sales, linked funding and launch concentration unverified. Not a buy signal." + contract(data)), admit_shadow=True)
         return
 
     pnl = pnl_usdc(out)
@@ -325,12 +327,11 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
         stats["open"] -= 1
         verdict = "POSITIVE" if pnl > 0 else "NON-POSITIVE"
         text = (header(data, "5-MINUTE RESULT — " + verdict) +
-                f"Estimated net result: {pnl_line(pnl)}\n"
+                f"Net P/L: {pnl_line(pnl)} | Returned {(SIZE+pnl)/1_000_000:.3f} USDC\n"
                 f"Entry quote delay: {data['entry_at']-data['alert_at']:.1f}s | "
                 f"Exit at {measured-data['entry_at']:.1f}s\n"
-                "Model: 1% slippage haircut per leg + 0.05 USDC estimated extra round-trip cost. "
-                "Actual fills, FOMO fees, rent, network fees and taxes may differ.\n" +
-                format_stats(stats, strategy))
+                "Model: 1% haircut/leg + 0.05 USDC extra estimated fees; actual fills/fees may differ.\n" +
+                format_stats(stats, strategy) + contract(data))
         store.save(data, (data["mint"] + ":final", text))
     else:
         data.update(stage=stage+1, due=data["entry_at"]+(stage+1)*60)
@@ -338,7 +339,7 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
         if stage == 1:
             msg = (data["mint"] + ":minute1", header(data, "1-MINUTE REVIEW") +
                    f"Estimated exit now: {pnl_line(pnl)}\n"
-                   "Quote-based estimate, not a buy or sell recommendation.")
+                   "Quote estimate only; next baseline exit at 5 min." + contract(data))
         store.save(data, msg)
 
 

@@ -107,12 +107,12 @@ class IntegrationTests(unittest.TestCase):
                 followup.main()
                 self.assertEqual(lookup.call_count, 2)
                 self.assertEqual(len(events), 10)
-                self.assertTrue(any("History unavailable" in e for e in events[5:]))
+                self.assertTrue(any("Creator history: UNKNOWN" in e for e in events[5:]))
                 self.assertTrue(any("per-run wallet limit" in e for e in events[5:]))
                 self.assertTrue(any("Creator unknown" in e for e in events[5:]))
-                self.assertTrue(all("OPPORTUNITY SCORE" in e and "/10" in e for e in events[5:]))
-                self.assertTrue(any("Token: Test Coin (TEST)" in e and "fomo.family/coin?address=mint1" in e for e in events[5:]))
-                self.assertTrue(all("Pool age at discovery" in e for e in events[5:]))
+                self.assertTrue(all("Opportunity" in e and "/10" in e for e in events[5:]))
+                self.assertTrue(any("Test Coin (TEST)" in e and "fomo.family/coin?address=mint1" in e for e in events[5:]))
+                self.assertTrue(all("Pool discovery" in e for e in events[5:]))
                 scanner.main()
                 self.assertFalse(queue.exists())
                 self.assertFalse(scanner.whale_queue_path().exists())
@@ -143,6 +143,7 @@ class IntegrationTests(unittest.TestCase):
                 self.assertTrue(any("CA: qualified" in m for m in messages))
                 self.assertTrue(any("CA: weak" in m and "5.6/10 (minimum 5)" in m for m in messages))
                 self.assertTrue(all("OPPORTUNITY SCORE" in m and "not a win probability" in m for m in messages))
+                self.assertTrue(all(m.startswith("🔎 WATCHLIST — WAIT") and m.index("OPPORTUNITY SCORE") < m.index("CA:") for m in messages))
                 self.assertEqual(set(json.loads(scanner.STATE.read_text())["sent"]), {"qualified:solana_pool0", "weak:solana_pool1"})
 
     def test_fast_candidate_alert_not_blocked_by_slow_lookup(self):
@@ -197,7 +198,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse(result["history_complete"])
         self.assertTrue(result["rate_limited"])
         self.assertEqual(result["transactions_checked"], 1)
-        message = followup.format_followup("current", "wallet", result)
+        message = followup.format_followup_verbose("current", "wallet", result)
         self.assertIn("INCOMPLETE (rate limited)", message)
         self.assertIn("Other distinct mint initializations observed: 1", message)
         self.assertIn("initial mint authority matched creator: 1", message)
@@ -209,7 +210,7 @@ class IntegrationTests(unittest.TestCase):
                   "failed_transactions": 0, "history_complete": True, "rate_limited": False,
                   "mint_details": [{"mint_address": other, "mint_authority_matches_wallet": True,
                                     "token_program": "TOKEN_2022", "date": "2026-12-25T12:00:00+00:00"}]}
-        text = followup.format_followup("current", "wallet", result, name="Current Coin",
+        text = followup.format_followup_verbose("current", "wallet", result, name="Current Coin",
                                        symbol="CC", pool_age_seconds=71,
                                        market={"buy_usd": 900, "sell_usd": 0, "rows_checked": 1})
         self.assertIn("Current Coin (CC)", text)
@@ -220,7 +221,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("initial mint authority matched", text)
 
     def test_developer_alert_risk_meanings_and_unknown_cautions(self):
-        report = followup.format_followup("mint", "wallet", None,
+        report = followup.format_followup_verbose("mint", "wallet", None,
                  metrics={"liquidity": 6000}, security={"freeze_active": True,
                  "risk_levels": ["warn"], "risk_details": [{"name": "Mutable metadata", "level": "warn"}]})
         self.assertIn("RISK FACTORS — WHAT THEY MEAN", report)
@@ -240,18 +241,32 @@ class IntegrationTests(unittest.TestCase):
         security = {"mint_active": True, "freeze_active": True, "top10": 90, "lp_locked": 0,
                     "insiders": 4, "risk_levels": ["danger"]*10,
                     "risk_details": [{"name": "Risk "+str(i)+"x"*70, "level": "danger"} for i in range(10)]}
-        report = followup.format_followup("M"*32, "W"*32, history, name="X"*80, symbol="Y"*20,
+        report = followup.format_followup_verbose("M"*32, "W"*32, history, name="X"*80, symbol="Y"*20,
                                           security=security)
         self.assertLessEqual(len(report.encode("utf-16-le"))//2, 3900)
         self.assertIn("Mint authority active", report)
         self.assertIn("Not a buy signal.", report)
         self.assertIn("fomo.family/coin?address=", report)
 
+    def test_compact_developer_report_leads_with_risk_and_missing_data(self):
+        kwargs=dict(name="Example",symbol="EX",pool_age_seconds=57,
+                    security={"freeze_active":True},
+                    market={"buy_usd":0,"sell_usd":900,"rows_checked":10})
+        compact=followup.format_followup("mint","wallet",None,verbose=False,**kwargs)
+        full=followup.format_followup("mint","wallet",None,verbose=True,**kwargs)
+        self.assertTrue(compact.startswith("👤 DEV / WHALES — RISK FLAGGED"))
+        self.assertIn("freeze token accounts",compact)
+        self.assertIn("Creator sampled buys/sells: $0 / $900",compact)
+        self.assertIn("Creator history: UNKNOWN",compact)
+        self.assertIn("Unknown:",compact)
+        self.assertIn("fomo.family/coin?address=mint",compact)
+        self.assertLess(len(compact),len(full))
+
     def test_empty_history_and_failed_lookup_are_not_safety_clearance(self):
         with patch.object(dev_tracker, "rpc_call", return_value=[]):
             result = dev_tracker.get_creator_history("wallet", max_transactions=5, rpc_timeout=3)
         self.assertEqual(result["transactions_checked"], 0)
-        self.assertIn("activity unknown", followup.format_followup("mint", "wallet", result))
+        self.assertIn("activity unknown", followup.format_followup_verbose("mint", "wallet", result))
         with patch.object(dev_tracker, "rpc_call", side_effect=RuntimeError("RPC down")):
             self.assertIsNone(dev_tracker.get_creator_history("wallet", max_transactions=5, rpc_timeout=3))
 

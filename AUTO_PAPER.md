@@ -100,3 +100,15 @@ size, negative outcomes, unverified exits and fees before choosing any rule;
 a positive matched total does not justify live trading.
 
 Run all offline tests: `python -m unittest discover -v`.
+
+## Compact Telegram alerts
+
+Watchlist messages start with WAIT, scores, security classification and liquidity.
+Developer follow-ups lead with risk flags and sampled creator/large-trader
+activity; missing checks are explicitly marked unknown. Set
+`TELEGRAM_VERBOSE_ALERTS=true` in the service runtime environment to restore
+the longer developer reports. The default is compact. Both formats retain
+links and safety caveats; compact output does not change entry filters,
+quotes or modeled fees. Paper tracker messages put the simulated outcome
+and reason before the contract address. Existing queued messages may use
+the old layout.

@@ -60,8 +60,8 @@ class Shadow:
         store.connection.commit()
 
     def notify(self, state, tag, body):
-        message = (f"🤖 AUTO PAPER V1 — {tag}\n{state['name']}\nCA: {state['mint']}\n"
-                   "5 USDC simulation | NO REAL TRADE\n" + body)
+        message = (f"🤖 AUTO PAPER — {tag}\n{state['name']} | 5 USDC simulation\n"
+                   + body + f"\nCA: {state['mint']}\nNO REAL TRADE")
         self.store.execute("""INSERT INTO paper_v1_outbox(id,message) VALUES(?,?)
                                ON CONFLICT(id) DO NOTHING""",
                            (state["mint"]+":auto:"+tag, message))
@@ -106,13 +106,9 @@ class Shadow:
             self.notify(state, "SKIPPED", reason + ". Baseline paper tracking continues.")
         else:
             self.notify(state, "SIMULATED ENTRY",
-                        f"Planned hold: {self.policy.hold_seconds//60} min. "
-                        f"Target quote checks: every {self.policy.sample_seconds}s. "
-                        f"Primary net target: {target_label(state)} ({state['target_net_return']/1_000_000:.2f} USDC including principal). "
-                        "Comparing virtual targets +10%, +15%, +20%, +40% on the same entry. "
-                        f"Buy quote fee rate: {fee_info(state['buy_quote_fees'])}. "
-                        "Extra modeled costs: 0.025 USDC buy + 0.025 USDC sell. "
-                        "Earlier exit may be triggered by price/quote risk. Experimental rules.")
+                        f"Target {target_label(state)} | Net return {state['target_net_return']/1_000_000:.2f} USDC\n"
+                        f"Hold {self.policy.hold_seconds//60} min | Checks ~{self.policy.sample_seconds}s | Risk exits earlier\n"
+                        "Compare +10%, +15%, +20%, +40% | Extra modeled fees 0.05 USDC")
 
     def due_one(self, now):
         row = self.store.execute("""SELECT payload FROM auto_shadow_v1
@@ -210,17 +206,11 @@ class Shadow:
                         "\nRechecking exit quote; no fill assumed.")
         elif action == "closed":
             self.notify(state, "SIMULATED EXIT",
-                        f"Primary target: {target_label(state)}\nReason: {state['trigger']}\n"
-                        f"Held: {(measured-state['entry_at'])/60:.2f} min\n"
-                        f"Conservative quoted proceeds: {state['exit_amount']/1_000_000:.3f} USDC\n"
-                        f"Extra modeled costs: {strat.BUY_COST_ESTIMATE/1_000_000:.3f} buy + "
-                        f"{strat.SELL_COST_ESTIMATE/1_000_000:.3f} sell (USDC)\n"
-                        f"Buy/sell quoted fee rates (already reflected): {fee_info(state.get('buy_quote_fees'))} / "
-                        f"{fee_info(state.get('sell_quote_fees'))}\n"
-                        f"Estimated net returned: {state['net_return']/1_000_000:.3f} USDC (includes principal)\n"
-                        f"Estimated net profit/loss: {money(state['pnl'])}\n"
-                        f"Net target reached: {'YES' if state['target_reached'] else 'NO'}\n"
-                        "Result uses a fresh quote after the trigger, not an actual fill.")
+                        f"Net P/L: {money(state['pnl'])} | Returned {state['net_return']/1_000_000:.3f} USDC\n"
+                        f"Reason: {state['trigger']} | Held {(measured-state['entry_at'])/60:.2f} min\n"
+                        f"Target {target_label(state)} reached: {'YES' if state['target_reached'] else 'NO'}\n"
+                        f"Extra modeled fees 0.05 USDC | Route fees already reflected\n"
+                        "Fresh exit quote, not an actual fill.")
         elif action == "unavailable":
             self.notify(state, "EXIT UNVERIFIED",
                         state.get("trigger","UNKNOWN")+" | No timely exit quote. "
