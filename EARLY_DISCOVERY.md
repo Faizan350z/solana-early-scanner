@@ -1,4 +1,4 @@
-# Early discovery / momentum pilot (V1)
+# Early discovery / momentum pilot (V2)
 
 **Simulation research only. Off by default.** The existing 30-second scanner,
 RugCheck, anti-dump entry gate, Jupiter quote model, database trade records,
@@ -7,7 +7,7 @@ There is no wallet, signing or execution code in this pilot.
 
 ## How it works
 
-- A separate best-effort worker subscribes to confirmed Pump.fun program logs
+- A separate best-effort worker subscribes to confirmed transactions mentioning the Pump.fun mint-authority PDA
   using the existing Helius API key and standard Solana logsSubscribe. The
   provider's standard WebSocket subscription is available on all plans
   (stream data and RPC calls consume credits). Source: https://www.helius.dev/docs/rpc/websocket
@@ -53,7 +53,7 @@ of locally observed WebSocket messages, UTC. It conservatively pre-reserves
 chunks and closes/backs off at budget exhaustion; the actual provider meter
 may differ (buffered messages, connection overhead, etc.). The cap is local
 to this worker and does not cover existing API calls or multiple replicas.
-The pilot can miss many launches and can pause early in the day; never
+The pilot can miss many launches and pause between sampling periods; never
 infer coverage from absence of matches. 48-hour observation retention,
 12,000 pool-row trim, limited daily budget history. The SQLite file is local
 to the work directory, so on an ephemeral container restart observations
@@ -90,3 +90,40 @@ quote availability. Telegram delivery itself can fail. Set
 `HEALTH_TELEGRAM_ENABLED=false` to opt out. No new credentials and no extra
 market-data API request are required. The discovery pilot's existing byte
 and lookup limits, paper-trade model, and entry/exit rules are unchanged.
+
+## Creation-only account filter and paced budgets (V2)
+
+- The official Pump IDL lists the fixed mint-authority PDA in both
+  `create` and `create_v2`, not the ordinary buy/sell instruction accounts.
+  The PDA derives from seed `mint-authority` under the Pump program, bump 255:
+  `TSLvdd1pWpHVjahSpsvCXUbgwsL3JAcvokwaKt1eokM`.
+  Use this account for the standard `logsSubscribe` mentions filter instead
+  of the whole program. The full parsed transaction still must verify the
+  actual Pump creation discriminator. This is a narrower candidate feed,
+  not a guarantee that all launch types are captured or every event is a create.
+  https://github.com/pump-fun/pump-public-docs/blob/main/idl/pump.json
+  https://solana.com/docs/rpc/websocket/logssubscribe
+- Both existing UTC-day limits are unchanged (100,000,000 reserved stream
+  bytes and 300 lookup attempts). Release 1/48 of each daily budget every
+  UTC half hour, accumulating unused allowance within the day. At most
+  approximately 2.08 MB and 6–7 additional lookup reservations are released
+  per slot. Prior consumption counts against the released allowance.
+  Close the socket before waiting; resume at the first eligible slot, or
+  recheck at UTC midnight (04:00 UAE) if no slot remains. Preserve unused
+  reserved stream credit in memory across pauses; a process restart is
+  conservative if the same SQLite file persists. A fully exhausted existing
+  day is not reset by this code. No budget increase or additional key.
+- Reserve message headroom atomically before receiving; reduce WebSocket
+  queue from 16 to 4. The byte estimate is local, not a provider meter.
+  Helius may charge for bytes buffered or never read and for connection
+  overhead; reconnects also cost credits. Verify actual dashboard usage.
+  https://www.helius.dev/docs/rpc/websocket
+- Health reports show locally reserved bytes and lookups versus daily
+  caps, current released allowance, and next eligible check time when paced.
+  Reservations are deliberately conservative, not exact provider usage.
+  If the database is inaccessible the report says unavailable.
+- This is still limited sampling, not continuous launch coverage; it may
+  spend the allowance quickly in a slot and miss launches while paused.
+  Existing local SQLite persistence limitation remains; an ephemeral
+  container may lose history and reset local reservations.
+  No market scanner/paper-trading decision rules or trading credentials change.

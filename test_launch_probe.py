@@ -84,7 +84,7 @@ class ProbeTests(unittest.TestCase):
             p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=lambda:NOW,rpc=rpc,connector=connector)
             sent=json.loads(ws.send.call_args.args[0])
             self.assertEqual(sent["method"],"logsSubscribe")
-            self.assertEqual(sent["params"][0]["mentions"],[p.PROGRAM])
+            self.assertEqual(sent["params"][0]["mentions"],[p.CREATION_ACCOUNT])
             with p.connect_db(path) as db:
                 row=db.execute("SELECT mint,signature FROM launches").fetchone()
                 self.assertEqual(tuple(row),(MINT,SIG))
@@ -177,6 +177,84 @@ class ProbeTests(unittest.TestCase):
                 self.assertFalse(p.lookup_budget_available(path,NOW))
                 self.assertFalse(p.reserve(path,NOW,"lookups",1))
                 self.assertTrue(p.reserve(path,NOW+86400,"lookups",1))
+
+    def test_creation_account_from_documented_seed(self):
+        import hashlib
+        # Known off-curve PDA bump (255), not a new account or keypair.
+        raw = hashlib.sha256(b"mint-authority"+bytes([255])+p.decode58(p.PROGRAM)
+                             +b"ProgramDerivedAddress").digest()
+        self.assertEqual(encode58(raw),p.CREATION_ACCOUNT)
+        self.assertNotEqual(p.CREATION_ACCOUNT,p.PROGRAM)
+
+    def test_pacing_rollover_carryover_and_legacy_usage(self):
+        start = NOW//86400*86400
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            with patch.object(p,"DAILY_LOOKUPS",48),patch.object(p,"DAILY_BYTES",4800):
+                self.assertEqual(p.paced_limit(start,4800),100)
+                self.assertTrue(p.reserve(path,start,"bytes",100,paced=True))
+                self.assertFalse(p.reserve(path,start,"bytes",1,paced=True))
+                self.assertTrue(p.reserve(path,start,"lookups",1,paced=True))
+                self.assertFalse(p.lookup_budget_available(path,start,paced=True))
+                self.assertEqual(p.pause_until(path,start,"lookups",1),start+1800)
+                self.assertTrue(p.reserve(path,start+3600,"bytes",200,paced=True))
+                self.assertTrue(p.reserve(path,start+3600,"lookups",2,paced=True))
+                self.assertEqual(p.budget_snapshot(path,start+3600)["bytes"],300)
+                # Old pilot had spent the entire day before the paced update.
+                self.assertTrue(p.reserve(path,start,"bytes",4500))
+                self.assertEqual(p.pause_until(path,start,"bytes",1),start+86400)
+                self.assertFalse(p.reserve(path,start+86399,"bytes",1,paced=True))
+                p.init_db(path)
+                self.assertTrue(p.reserve(path,start+86400,"bytes",100,paced=True))
+
+    def test_worker_pauses_without_connection_then_resumes(self):
+        start=NOW//86400*86400
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            now=[start]
+            stop=Mock()
+            stopped=[False]
+            stop.is_set.side_effect=lambda:stopped[0]
+            def wait(seconds):
+                now[0]+=seconds
+                return stopped[0]
+            stop.wait.side_effect=wait
+            ws=Mock()
+            ws.recv.return_value=json.dumps({"method":"logsNotification","params":{"result":{"value":
+                    {"signature":SIG,"err":None,"logs":["Program log: Instruction: Create"]}}}})
+            ctx=Mock()
+            ctx.__enter__=Mock(return_value=ws)
+            ctx.__exit__=Mock(return_value=False)
+            def connect(*args,**kwargs):
+                self.assertEqual(now[0],start+1800)
+                return ctx
+            connector=Mock(side_effect=connect)
+            def rpc(key,sig):
+                stopped[0]=True
+                return transaction(instruction())
+            with patch.object(p,"DAILY_LOOKUPS",48):
+                self.assertTrue(p.reserve(path,start,"lookups",1,paced=True))
+                p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=lambda:now[0],
+                         rpc=rpc,connector=connector)
+                self.assertEqual(connector.call_count,1)
+                self.assertEqual(p.budget_snapshot(path,now[0])["lookups"],2)
+                self.assertEqual(stop.wait.call_args_list[0].args[0],1800)
+
+    def test_byte_reservation_is_atomic_and_released_over_day(self):
+        start=NOW//86400*86400
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            needed=p.stream_reservation(0)
+            self.assertTrue(p.reserve(path,start,"bytes",needed,paced=True))
+            self.assertTrue(p.reserve(path,start,"bytes",needed,paced=True))
+            self.assertFalse(p.reserve(path,start,"bytes",needed,paced=True))
+            self.assertEqual(p.budget_snapshot(path,start)["bytes"],2*needed)
+            self.assertEqual(p.pause_until(path,start,"bytes",needed),start+1800)
+            self.assertTrue(p.reserve(path,start+1800,"bytes",needed,paced=True))
+
 
 def trade(offset,price,side="buy",**extra):
     a={"block_timestamp":datetime.fromtimestamp(NOW+offset,timezone.utc).isoformat(),

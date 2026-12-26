@@ -81,6 +81,7 @@ def main():
     paper_stop = Event()
     paper_thread = None
     discovery_thread = None
+    discovery_db = None
     health = runtime_health.Health()
     health_thread = None
     consecutive_failures = 0
@@ -103,6 +104,7 @@ def main():
     if runtime_health.enabled(env):
         health_thread = Thread(target=runtime_health.worker,
                                args=(env,health,paper_thread,discovery_thread,paper_stop),
+                               kwargs={"discovery_db": discovery_db if discovery_thread else None},
                                daemon=True,name="scanner-health")
         health_thread.start()
     with ThreadPoolExecutor(max_workers=1) as worker:
