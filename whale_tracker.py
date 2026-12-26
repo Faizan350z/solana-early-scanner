@@ -228,11 +228,12 @@ def main():
         if not rate_limited:
             try:
                 rows = fetch_trades(item["pool"])
+                sampled_at=datetime.now(timezone.utc)
                 result = summarize(rows, item["mint"], item["liquidity"],
-                                   item.get("creator"), item.get("top_owners", []), watchlist)
+                                   item.get("creator"), item.get("top_owners", []), watchlist,now=sampled_at)
                 if os.environ.get("EARLY_DISCOVERY_ENABLED", "").lower() == "true":
                     try:
-                        result["momentum"] = momentum.summarize(rows,item["mint"])
+                        result["momentum"] = momentum.summarize(rows,item["mint"],now=sampled_at)
                     except Exception as exc:
                         print(f"Momentum sample unavailable: {type(exc).__name__}",flush=True)
                 print(f"Trade API returned {len(rows)} rows; usable recent rows: {result['rows_checked']}.")

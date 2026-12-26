@@ -52,6 +52,12 @@ def summarize(rows, mint, now=None):
     fresh=bool(latest and end-latest[0]<=10)
     result={"rows":len(trades),"price_points":len(points),"sample_time":end,
             "latest_age_seconds":end-latest[0] if latest else None,"windows":{}}
+    if len(points)>=2:
+        result["observed_change_pct"]=(latest[1]/points[0][1]-1)*100
+        result["observed_span_seconds"]=latest[0]-points[0][0]
+    else:
+        result["observed_change_pct"]=None
+        result["observed_span_seconds"]=None
     for seconds in (15,30,60):
         boundary=end-seconds
         # No interpolation or extrapolation: require a point around the actual boundary.
@@ -87,7 +93,20 @@ def format_summary(result):
         flags.append("peak reversal")
     risk = ", ".join(flags) if flags else ("no threshold crossed" if change30 is not None and change60 is not None and dd is not None else "unknown")
     flow="unknown" if buy is None or sell is None else f"${buy:,.0f}/${sell:,.0f}"
+    age=result.get("latest_age_seconds")
+    observed=result.get("observed_change_pct")
+    span=result.get("observed_span_seconds")
+    if age is None:
+        diagnostic="No usable token USD price points"
+    elif age>10:
+        diagnostic=f"Last price {age:.0f}s old; fixed windows stale"
+    elif any(v["change_pct"] is None for v in windows.values()):
+        diagnostic=f"Only {result['price_points']} price points; missing window baseline"
+    else:
+        diagnostic=f"Last price {age:.0f}s old"
+    if observed is not None and span is not None:
+        diagnostic+=f" | observed {observed:+.1f}% over {span:.0f}s (not fixed-window momentum)"
     return ("Approx. momentum 15/30/60s: "+ " / ".join(p)+
             f" | 60s peak drawdown {pct(sixty['drawdown_pct'])}\n"
             f"Sampled low extension {pct(sixty['extension_pct'])} | Experimental flags: {risk}\n"
-            f"60s sampled buys/sells: {flow} | ? = insufficient data; not an exit quote")
+            f"60s sampled buys/sells: {flow} | ? = insufficient data; not an exit quote\n"+diagnostic)

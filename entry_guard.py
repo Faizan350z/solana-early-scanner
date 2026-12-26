@@ -13,6 +13,7 @@ MAX_ROUND_TRIP_LOSS = 0.08
 MAX_PRICE_DROP = 0.15
 MAX_PRICE_RISE = 0.30
 MAX_LIQUIDITY_DROP = 0.10
+RECOVERY_REASONS = {"Insufficient recent attributable trade data", "Recent sell volume exceeds buy volume"}
 
 
 def number(value):
@@ -83,7 +84,8 @@ def fetch_market(mint, pool):
                 and row.get("pairAddress") == pool
                 and (row.get("baseToken") or {}).get("address") == mint):
             return {"price": number(row.get("priceUsd")),
-                    "liquidity": number((row.get("liquidity") or {}).get("usd"))}
+                    "liquidity": number((row.get("liquidity") or {}).get("usd")),
+                    "volume":number((row.get("volume") or {}).get("m5"))}
     raise ValueError("Exact pool/mint not found")
 
 
@@ -119,6 +121,27 @@ def trades_gate(sample, recent, liquidity):
     return result("PASS")
 
 
+def trade_observations(rows, data, liquidity, now):
+    context=data["entry_context"]
+    recent_rows=[]
+    for row in rows:
+        try:
+            stamp=datetime.fromisoformat(row["attributes"]["block_timestamp"].replace("Z","+00:00"))
+            if 0 <= (now-stamp).total_seconds() <= 30:
+                recent_rows.append(row)
+        except (KeyError, TypeError, AttributeError, ValueError):
+            continue
+    args=(data["mint"],liquidity,context["creator"],context.get("top_owners",[]))
+    return (whale_tracker.summarize(rows,*args,now=now),
+            whale_tracker.summarize(recent_rows,*args,now=now))
+
+
+def known_trade_danger(sample,recent,liquidity):
+    threshold=max(250,liquidity*.05)
+    return (sample["creator_sell_usd"]>0 or recent["largest_sell"]>=threshold
+            or recent["owner_sell_usd"]>=threshold)
+
+
 def check_entry(data, *, clock=time.time, market_fetch=fetch_market,
                 trade_fetch=whale_tracker.fetch_trades):
     context = data.get("entry_context")
@@ -132,19 +155,14 @@ def check_entry(data, *, clock=time.time, market_fetch=fetch_market,
             return observed
         rows = trade_fetch(data["pool"])
         now = datetime.fromtimestamp(clock(), timezone.utc)
-        recent_rows = []
-        for row in rows:
-            try:
-                raw = row["attributes"]["block_timestamp"]
-                stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                if 0 <= (now - stamp).total_seconds() <= 30:
-                    recent_rows.append(row)
-            except (KeyError, TypeError, AttributeError, ValueError):
-                continue
-        args = (data["mint"], market["liquidity"], context["creator"], context.get("top_owners", []))
-        sample = whale_tracker.summarize(rows, *args, now=now)
-        recent = whale_tracker.summarize(recent_rows, *args, now=now)
-        decision = trades_gate(sample, recent, market["liquidity"])
+        sample,recent=trade_observations(rows,data,market["liquidity"],now)
+        decision=trades_gate(sample,recent,market["liquidity"])
+        # Original decision is unchanged. Only explicitly temporary trade reasons
+        # without known concurrent creator/whale risk qualify for recovery research.
+        if (decision["reasons"] and decision["reasons"][0] in RECOVERY_REASONS
+                and sample["creator_known"] and sample["top_owners_known"]
+                and not known_trade_danger(sample,recent,market["liquidity"])):
+            decision["recovery_eligible"]=True
         if decision["status"] == "PASS":
             decision["limitations"] = ["Single-pool sample; pre-migration sales, linked funding and launch-time holder concentration unverified."]
         return decision
