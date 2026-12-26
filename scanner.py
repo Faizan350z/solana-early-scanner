@@ -427,6 +427,7 @@ def main():
             "score": score, "key": key, "mint": mint,
             "pool_address": pool_address, "name": name, "symbol": symbol,
             "price": price, "created_dt": created_dt, "age": int(age),
+            "observed_at": now.timestamp(),
             "metrics": {"liquidity": liq, "volume": volume, "buys": buys, "sells": sells},
         })
 
@@ -488,9 +489,9 @@ def main():
                     f"Token: {name} ({symbol})\n\n"
                     f"CA: {mint}\n\n"
                     f"⭐ EARLY TOKEN SCORE: {c['score']}/100\n"
-                    f"📊 PROFIT POTENTIAL: {potential:.1f}/10 (minimum {MIN_PROFIT_POTENTIAL:g})\n"
+                    f"📊 OPPORTUNITY SCORE: {potential:.1f}/10 (minimum {MIN_PROFIT_POTENTIAL:g})\n"
                     f"Input coverage: {rating['coverage']}% — not a win probability.\n"
-                    "Unbacktested market/security heuristic; trade-flow and wallet checks follow separately.\n\n"
+                    "Unbacktested market/security heuristic; entry not approved. Trade-flow and wallet checks follow separately.\n\n"
                     f"🚀 OPEN IN FOMO:\n{fomo_link(mint)}\n\n"
                     "📊 MARKET SNAPSHOT\n\n"
                     f"Pool age at discovery: {c['age']}s | At alert: {alert_age}s\n"
@@ -509,7 +510,13 @@ def main():
                 if os.environ.get("PAPER_TRACKER_ENABLED", "").lower() == "true":
                     try:
                         from paper_tracker import record_signal
-                        record_signal(mint, name, pool_address, potential)
+                        record_signal(mint, name, pool_address, potential, entry_context={
+                            "metrics": metrics, "security": security,
+                            "price": c["price"], "pool_age": c["age"],
+                            "observed_at": c["observed_at"], "creator": creator,
+                            "top_owners": [h["owner"] for h in (check.get("top_holders") or [])[:10]
+                                           if isinstance(h, dict) and isinstance(h.get("owner"), str)]
+                        })
                     except Exception as exc:
                         print(f"Paper tracker handoff failed: {type(exc).__name__}")
                 sent.add(key)
@@ -542,3 +549,4 @@ def main():
 if __name__ == "__main__":
 
     main()
+

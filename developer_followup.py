@@ -26,13 +26,13 @@ def format_followup(mint, creator, history, *, name=None, symbol=None, pool_age_
     score_text = f"{score:.1f}/10" if score is not None else "UNRATED"
     if rating["coverage"] < 70:
         score_text += " — limited evidence"
-    lines.extend(["📊 SHORT-TERM PROFIT POTENTIAL",
+    lines.extend(["📊 OPPORTUNITY SCORE",
                   f"⭐ Score: {score_text}",
                   f"Input coverage: {rating['coverage']}% (not confidence or win probability)",
                   "Unbacktested heuristic — not a forecast of profit, return or safety."])
     lines.append("⚠️ RISK FACTORS — WHAT THEY MEAN")
     if rating["flags"]:
-        lines.append("🔴 Serious reported risk: profit-potential score capped at 3/10.")
+        lines.append("🔴 Serious reported risk: opportunity score capped at 3/10.")
     notes = risk_explanations(metrics, security, trades, market)
     if notes:
         lines.extend(notes)
@@ -219,3 +219,4 @@ if __name__ == "__main__":
         send_telegram("🧪 DEVELOPER TRACKER TEST\n\nSeparate developer bot is connected. Not a buy signal.")
     else:
         main()
+

@@ -25,7 +25,7 @@ class PaperTrackerTests(unittest.TestCase):
 
     def step(self, quote, now):
         data = self.db.due(now)[0]
-        p.process_position(self.db, quote, data, now, clock=lambda: now)
+        p.process_position(self.db, quote, data, now, clock=lambda: now, guard=lambda *a, **kw: {"status":"PASS", "reasons":[]})
 
     def test_quote_is_read_only_and_haircut(self):
         class Response:
@@ -55,12 +55,12 @@ class PaperTrackerTests(unittest.TestCase):
     def test_full_five_minutes_and_persisted_win(self):
         self.db.ingest(self.event())
         quote = Mock()
-        quote.quote.side_effect = [1000, 4_500_000, 4_600_000, 5_000_000, 5_000_000, 6_000_000]
+        quote.quote.side_effect = [1000, 4_900_000, 4_500_000, 4_600_000, 5_000_000, 5_000_000, 6_000_000]
         self.step(quote, 1002)
         self.assertFalse(self.db.due(1061))
         for minute in range(1,6):
             self.step(quote, 1002+60*minute)
-        self.assertEqual(quote.quote.call_count, 6)
+        self.assertEqual(quote.quote.call_count, 7)
         self.assertEqual(self.db.summary()["wins"], 1)
         self.assertEqual(self.db.summary()["closed"], 1)
         self.assertEqual(quote.quote.call_args_list[0].args, (p.USDC,MINT,p.SIZE))
@@ -68,7 +68,7 @@ class PaperTrackerTests(unittest.TestCase):
         notes = []
         while row := self.db.next_message():
             notes.append(row[1]); self.db.sent(row[0])
-        self.assertEqual(len(notes), 2)
+        self.assertEqual(len(notes), 3)
         self.assertTrue(any("1-MINUTE REVIEW" in n for n in notes))
         self.assertTrue(any("+0.950 USDC" in n and "100.0%" in n for n in notes))
 
@@ -82,7 +82,7 @@ class PaperTrackerTests(unittest.TestCase):
         self.assertEqual(self.db.summary()["no_entry"], 1)
         self.db.ingest(self.event(MINT2, 1100))
         quote.quote.side_effect = None
-        quote.quote.return_value = 1000
+        quote.quote.side_effect = [1000, 4_950_000]
         self.step(quote, 1101)
         # Missing intermediate checks are not filled with a later quote.
         for minute in range(1,6):
@@ -98,7 +98,7 @@ class PaperTrackerTests(unittest.TestCase):
         self.db.ingest(self.event())
         quote = Mock()
         quote.quote.return_value = 1000
-        p.process_position(self.db, quote, self.db.due(1000)[0], 1000, clock=lambda:1032)
+        p.process_position(self.db, quote, self.db.due(1000)[0], 1000, clock=lambda:1032, guard=lambda *a, **kw: {"status":"PASS", "reasons":[]})
         self.assertEqual(self.db.summary()["no_entry"], 1)
 
     def test_unique_coin_and_spool_survival(self):
@@ -143,3 +143,4 @@ class PaperTrackerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
