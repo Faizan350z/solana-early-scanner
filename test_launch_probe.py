@@ -89,6 +89,81 @@ class ProbeTests(unittest.TestCase):
                 row=db.execute("SELECT mint,signature FROM launches").fetchone()
                 self.assertEqual(tuple(row),(MINT,SIG))
 
+    def test_rpc_error_does_not_disconnect_stream(self):
+        from runtime_health import Health
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            stop=Event()
+            health=Health()
+            ws=Mock()
+            def event(sig):
+                return json.dumps({"method":"logsNotification","params":{"result":{"value":
+                    {"signature":sig,"err":None,"logs":["Program log: Instruction: Create"]}}}})
+            ws.recv.side_effect=[event(SIG),event("D"*88)]
+            ctx=Mock()
+            ctx.__enter__=Mock(return_value=ws)
+            ctx.__exit__=Mock(return_value=False)
+            connector=Mock(return_value=ctx)
+            current=[NOW]
+            def clock():
+                current[0]+=3
+                return current[0]
+            def rpc(key,sig):
+                if sig==SIG:
+                    raise p.RPCError(-32015)
+                stop.set()
+                return transaction(instruction())
+            p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=clock,rpc=rpc,
+                     connector=connector,health=health)
+            self.assertEqual(connector.call_count,1)
+            self.assertEqual(ws.recv.call_count,2)
+            self.assertEqual(health.snapshot()["lookup_errors"],1)
+            self.assertEqual(health.snapshot()["launches"],1)
+            self.assertEqual(health.snapshot()["stream_errors"],0)
+
+    def test_rpc_rate_limit_keeps_stream_and_skips_until_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            stop=Event()
+            ws=Mock()
+            now=[NOW]
+            calls=[]
+            signatures=[SIG,"D"*88,"E"*88]
+            def recv(timeout):
+                sig=signatures.pop(0)
+                now[0]+= 65 if sig=="E"*88 else 3
+                return json.dumps({"method":"logsNotification","params":{"result":{"value":
+                    {"signature":sig,"err":None,"logs":["Program log: Instruction: Create"]}}}})
+            ws.recv.side_effect=recv
+            ctx=Mock()
+            ctx.__enter__=Mock(return_value=ws)
+            ctx.__exit__=Mock(return_value=False)
+            connector=Mock(return_value=ctx)
+            def rpc(key,sig):
+                calls.append(sig)
+                if sig==SIG:
+                    raise p.RPCError(429)
+                stop.set()
+                return transaction(instruction())
+            p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=lambda:now[0],
+                     rpc=rpc,connector=connector)
+            self.assertEqual(calls,[SIG,"E"*88])
+            self.assertEqual(connector.call_count,1)
+
+    def test_lookup_requests_version_one_and_sanitizes_rpc_error(self):
+        from io import BytesIO
+        def opener(req, timeout):
+            request=json.loads(req.data)
+            self.assertEqual(request["params"][1]["maxSupportedTransactionVersion"],1)
+            return BytesIO(json.dumps({"error":{"code":-32015,"message":"test-secret"}}).encode())
+        with patch.object(p,"urlopen",side_effect=opener):
+            with self.assertRaises(p.RPCError) as cm:
+                p.lookup("test-secret",SIG)
+            self.assertEqual(cm.exception.code,-32015)
+            self.assertNotIn("test-secret",p.safe_error(cm.exception))
+
     def test_daily_caps_survive_reopen(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"probe.db"

@@ -204,6 +204,23 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("initial mint authority matched creator: 1", message)
         self.assertIn("Token-2022 mints: 1", message)
 
+    def test_version_one_parsed_history_and_incomplete_response(self):
+        def rpc(method,params,*,timeout):
+            if method=="getSignaturesForAddress":
+                return [{"signature":"v1"},{"signature":"missing"}]
+            self.assertEqual(params[1]["maxSupportedTransactionVersion"],1)
+            if params[0]=="missing":
+                return {"version":1,"transaction":{}}
+            return {"version":1,"meta":{"err":None,"innerInstructions":[]},
+                    "transaction":{"message":{"instructions":[{"programId":
+                    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                    "parsed":{"type":"initializeMint2","info":{"mint":"mint","mintAuthority":"wallet"}}}]}}}
+        with patch.object(dev_tracker,"rpc_call",side_effect=rpc),patch.object(dev_tracker.time,"sleep"):
+            result=dev_tracker.get_creator_history("wallet",max_transactions=2)
+        self.assertEqual(result["transactions_checked"],1)
+        self.assertEqual(result["possible_mint_addresses"],["mint"])
+        self.assertFalse(result["history_complete"])
+
     def test_other_observed_mint_gets_fomo_link_without_claiming_launch(self):
         other = "A" * 32
         result = {"transactions_checked": 1, "transactions_found": 1,
