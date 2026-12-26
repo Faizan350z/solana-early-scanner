@@ -146,6 +146,35 @@ class IntegrationTests(unittest.TestCase):
                 self.assertTrue(all(m.startswith("🔎 WATCHLIST — WAIT") and m.index("OPPORTUNITY SCORE") < m.index("CA:") for m in messages))
                 self.assertEqual(set(json.loads(scanner.STATE.read_text())["sent"]), {"qualified:solana_pool0", "weak:solana_pool1"})
 
+    def test_preliminary_launch_only_prioritizes_watchlist_not_rejected_coin(self):
+        import launch_probe as probe
+        good="A"*32
+        bad="B"*32
+        pgood,pbad=pool(good,0),pool(bad,1)
+        pgood["attributes"]["address"]="C"*32
+        pbad["attributes"]["address"]="D"*32
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=root/"probe.db"
+            probe.init_db(db)
+            now=datetime.now(timezone.utc).timestamp()
+            probe.save_candidates(db,"E"*88,[good],now-30)
+            probe.save_candidates(db,"F"*88,[bad],now-30)
+            with patch.dict("os.environ",{"EARLY_DISCOVERY_ENABLED":"true","EARLY_DISCOVERY_DB":str(db),
+                            "DEV_TELEGRAM_ENABLED":"false","PAPER_TRACKER_ENABLED":"false","RUGCHECK_TEST_MODE":"false"}), \
+                 patch.object(scanner,"STATE",root/"state.json"),patch.object(scanner,"DEVELOPER_QUEUE",root/"queue.json"), \
+                 patch.object(scanner,"get_json",return_value={"data":[pgood,pbad]}), \
+                 patch.object(scanner,"rugcheck_report",side_effect=lambda mint: safe_report() if mint==good else
+                              dict(safe_report(),freeze_authority="active")), \
+                 patch.object(scanner,"send_telegram") as send:
+                scanner.main()
+            send.assert_called_once()
+            self.assertIn("UNVERIFIED",send.call_args.args[0])
+            self.assertIn("WAIT (entry not approved)",send.call_args.args[0])
+            with probe.connect_db(db) as conn:
+                self.assertEqual([r["mint"] for r in conn.execute("SELECT mint FROM launch_priority")],[good])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM launches").fetchone()[0],0)
+
     def test_fast_candidate_alert_not_blocked_by_slow_lookup(self):
         sent_fast = Event()
         reports = {"fast": safe_report(), "slow": safe_report()}
