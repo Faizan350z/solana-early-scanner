@@ -2,7 +2,10 @@
 from dataclasses import dataclass
 
 SIZE = 5_000_000
-EXTRA_COST = 50_000
+BUY_COST_ESTIMATE = 25_000  # 0.025 USDC extra, beyond route quote
+SELL_COST_ESTIMATE = 25_000 # 0.025 USDC extra, beyond route quote
+EXTRA_COST = BUY_COST_ESTIMATE + SELL_COST_ESTIMATE
+TARGET_NET_RETURN = 7_000_000
 
 
 @dataclass(frozen=True)
@@ -12,7 +15,7 @@ class Policy:
     hold_seconds: int = 180
     exit_grace_seconds: int = 30
     stop_loss_bps: int = 1000
-    take_profit_bps: int = 3000
+    take_profit_bps: int = 4000
     trail_activate_bps: int = 1500
     trailing_drawdown_bps: int = 1000
     rapid_drop_bps: int = 1200
@@ -26,8 +29,13 @@ POLICY = Policy()
 WORST_CASE = SIZE + EXTRA_COST
 
 
+def net_return(exit_amount):
+    """The quote already reflects the route fee and conservative slippage."""
+    return exit_amount - EXTRA_COST
+
+
 def pnl(exit_amount):
-    return exit_amount - SIZE - EXTRA_COST
+    return net_return(exit_amount) - SIZE
 
 
 def return_bps(exit_amount):
@@ -40,7 +48,9 @@ def initial(mint, name, token_amount, entry_at, reverse_quote, policy=POLICY):
             "hold_until": entry_at + policy.hold_seconds, "status": "open",
             "peak": reverse_quote, "last_amount": reverse_quote,
             "last_at": entry_at, "missing": 0, "samples": [],
-            "strategy": "auto_shadow_v1"}
+            "strategy": "auto_shadow_v1",
+            "buy_cost_estimate": BUY_COST_ESTIMATE, "sell_cost_estimate": SELL_COST_ESTIMATE,
+            "target_net_return": SIZE + SIZE * policy.take_profit_bps // 10000}
 
 
 def admission(open_count, losses, entries, policy=POLICY):
@@ -75,7 +85,8 @@ def advance(state, amount, now, policy=POLICY):
             state["due"] = min(now + 5, state["exit_deadline"] + 1)
             return None
         state.update(status="closed", due=0, finished_at=now, exit_amount=amount,
-                     pnl=pnl(amount))
+                     pnl=pnl(amount), net_return=net_return(amount),
+                     target_reached=net_return(amount) >= state.get("target_net_return", TARGET_NET_RETURN))
         return "closed"
 
     if amount is None:
@@ -101,7 +112,7 @@ def advance(state, amount, now, policy=POLICY):
         return request_exit(state, "RAPID_DROP", now, policy)
     if ret <= -policy.stop_loss_bps:
         return request_exit(state, "STOP_LOSS", now, policy)
-    if ret >= policy.take_profit_bps:
+    if net_return(amount) >= state.get("target_net_return", TARGET_NET_RETURN):
         return request_exit(state, "TAKE_PROFIT", now, policy)
     if trailing:
         return request_exit(state, "TRAILING_EXIT", now, policy)

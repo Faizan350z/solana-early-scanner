@@ -43,12 +43,36 @@ class StrategyTests(unittest.TestCase):
 
     def test_profit_and_trailing(self):
         state=initial()
-        self.assertEqual(s.advance(state,6_600_000,NOW+10),"trigger")
+        self.assertEqual(s.advance(state,7_100_000,NOW+10),"trigger")
         self.assertEqual(state["trigger"],"TAKE_PROFIT")
         state=initial()
         self.assertIsNone(s.advance(state,6_200_000,NOW+10))
         self.assertEqual(s.advance(state,5_550_000,NOW+30),"trigger")
         self.assertEqual(state["trigger"],"TRAILING_EXIT")
+
+    def test_seven_dollar_target_after_costs(self):
+        state=initial()
+        # 7.049999 before extra costs misses by one atomic USDC;
+        # 7.05 reaches exactly +40% net.
+        self.assertIsNone(s.advance(state,7_049_999,NOW+10))
+        self.assertEqual(s.advance(state,7_050_000,NOW+20),"trigger")
+        self.assertEqual(state["trigger"],"TAKE_PROFIT")
+        self.assertEqual(s.advance(state,7_030_000,NOW+22),"closed")
+        self.assertEqual(state["net_return"],6_980_000)
+        self.assertFalse(state["target_reached"])
+        state=initial()
+        self.assertEqual(s.advance(state,7_050_000,NOW+10),"trigger")
+        self.assertEqual(s.advance(state,7_050_000,NOW+12),"closed")
+        self.assertEqual(state["pnl"],2_000_000)
+        self.assertTrue(state["target_reached"])
+
+    def test_quote_fees_are_metadata_only(self):
+        info={"inputMint":paper.USDC,"outputMint":MINT,"inAmount":str(paper.SIZE),
+              "outAmount":"1000000","routePlan":[{}],"feeBps":50,
+              "signatureFeeLamports":5000,"prioritizationFeeLamports":10000}
+        self.assertEqual(paper.conservative_output(info,paper.USDC,MINT,paper.SIZE),990000)
+        self.assertEqual(paper.quote_fees(info)["feeBps"],50)
+        self.assertEqual(paper.quote_fees(info)["signatureFeeLamports"],5000)
 
     def test_missing_quote_marks_unverified_not_loss(self):
         state=initial()

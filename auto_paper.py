@@ -20,6 +20,12 @@ def day_start(now):
     return stamp.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
+def fee_info(info):
+    # FeeBps is informational and already reflected in the route quote.
+    bps = (info or {}).get("feeBps")
+    return f"{bps/100:.2f}%" if type(bps) is int else "not reported"
+
+
 def money(atomic):
     return f"{atomic/1_000_000:+.3f} USDC ({atomic/strat.SIZE*100:+.2f}%)"
 
@@ -57,6 +63,7 @@ class Shadow:
                         (strat.WORST_CASE,start)).fetchone()[0]
         state = strat.initial(baseline["mint"], baseline["name"], baseline["token_amount"],
                               now, baseline["entry_round_trip_usdc"], self.policy)
+        state["buy_quote_fees"] = baseline.get("buy_quote_fees") or {}
         reason = strat.admission(open_count, losses, entries, self.policy)
         if reason:
             state.update(status="skipped", due=0, finished_at=now, skip_reason=reason)
@@ -73,6 +80,9 @@ class Shadow:
             self.notify(state, "SIMULATED ENTRY",
                         f"Planned hold: {self.policy.hold_seconds//60} min. "
                         f"Target quote checks: every {self.policy.sample_seconds}s. "
+                        f"Net return target: {state['target_net_return']/1_000_000:.2f} USDC (including principal). "
+                        f"Buy quote fee rate: {fee_info(state['buy_quote_fees'])}. "
+                        "Extra modeled costs: 0.025 USDC buy + 0.025 USDC sell. "
                         "Earlier exit may be triggered by price/quote risk. Experimental rules.")
 
     def due_one(self, now):
@@ -99,6 +109,8 @@ class Shadow:
         if not expired:
             try:
                 amount = quote.quote(state["mint"], USDC, state["token_amount"])
+                info = getattr(quote, "last_quote_fees", None)
+                state["sell_quote_fees"] = info.copy() if isinstance(info, dict) else {}
             except quote_error:
                 pass
         measured = clock()
@@ -118,7 +130,14 @@ class Shadow:
             self.notify(state, "SIMULATED EXIT",
                         f"Reason: {state['trigger']}\n"
                         f"Held: {(measured-state['entry_at'])/60:.2f} min\n"
-                        f"Estimated net: {money(state['pnl'])}\n"
+                        f"Conservative quoted proceeds: {state['exit_amount']/1_000_000:.3f} USDC\n"
+                        f"Extra modeled costs: {strat.BUY_COST_ESTIMATE/1_000_000:.3f} buy + "
+                        f"{strat.SELL_COST_ESTIMATE/1_000_000:.3f} sell (USDC)\n"
+                        f"Buy/sell quoted fee rates (already reflected): {fee_info(state.get('buy_quote_fees'))} / "
+                        f"{fee_info(state.get('sell_quote_fees'))}\n"
+                        f"Estimated net returned: {state['net_return']/1_000_000:.3f} USDC (includes principal)\n"
+                        f"Estimated net profit/loss: {money(state['pnl'])}\n"
+                        f"Net target reached: {'YES' if state['target_reached'] else 'NO'}\n"
                         "Result uses a fresh quote after the trigger, not an actual fill.")
         elif action == "unavailable":
             self.notify(state, "EXIT UNVERIFIED",

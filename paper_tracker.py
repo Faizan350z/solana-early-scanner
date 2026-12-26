@@ -52,8 +52,10 @@ class QuoteClient:
     def __init__(self, api_key, *, clock=time.monotonic, sleep=time.sleep, opener=urlopen):
         self.api_key, self.clock, self.sleep, self.opener = api_key, clock, sleep, opener
         self.last_request = None
+        self.last_quote_fees = None
 
     def quote(self, input_mint, output_mint, amount):
+        self.last_quote_fees = None
         # Free API: at most one request/second. No taker or execution endpoint.
         if self.last_request is not None:
             self.sleep(max(0, 1.1 - (self.clock() - self.last_request)))
@@ -66,13 +68,28 @@ class QuoteClient:
         try:
             with self.opener(req, timeout=5) as response:
                 data = json.loads(response.read())
-            return conservative_output(data, input_mint, output_mint, amount)
+            output = conservative_output(data, input_mint, output_mint, amount)
+            self.last_quote_fees = quote_fees(data)
+            return output
         except HTTPError as exc:
             raise QuoteUnavailable("HTTP " + str(exc.code)) from None
         except QuoteUnavailable:
             raise
         except Exception as exc:
             raise QuoteUnavailable(type(exc).__name__) from None
+
+
+def quote_fees(data):
+    """Retain reported fee metadata only; never subtract route fees twice."""
+    fees = {}
+    for key in ("feeBps", "signatureFeeLamports", "prioritizationFeeLamports", "rentFeeLamports"):
+        value = data.get(key)
+        if type(value) is int and value >= 0:
+            fees[key] = value
+    mint = data.get("feeMint")
+    if isinstance(mint, str) and MINT.fullmatch(mint):
+        fees["feeMint"] = mint
+    return fees
 
 
 def conservative_output(data, input_mint, output_mint, amount):
@@ -250,6 +267,9 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
         direction = (USDC, data["mint"]) if stage == 0 else (data["mint"], USDC)
         out = quote.quote(*direction, amount)
         if stage == 0:
+            info = getattr(quote, "last_quote_fees", None)
+            if isinstance(info, dict):
+                data["buy_quote_fees"] = info.copy()
             if clock() > deadline + GRACE:
                 raise QuoteUnavailable("Entry quote arrived after window")
             reverse = quote.quote(data["mint"], USDC, out)

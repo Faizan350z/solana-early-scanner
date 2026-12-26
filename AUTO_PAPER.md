@@ -26,7 +26,7 @@ the existing guard and its two Jupiter order *quotes*.
 | Planned holding period | 3 minutes |
 | Quote check target | 10 seconds |
 | Net loss trigger | -10% |
-| Net profit trigger | +30% |
+| Net profit trigger | +40% (7 USDC net returned) |
 | Trailing trigger | 10% off highest exit quote, after +15% net |
 | Emergency rapid drop | 12% quote drop within 20 seconds |
 | Consecutive missing quotes | 2 -> exit intent |
@@ -35,8 +35,18 @@ the existing guard and its two Jupiter order *quotes*.
 | Gross daily modeled loss budget | 10 USDC (UTC date) |
 | Daily admitted trades | 20 |
 
-Net returns include the baseline modeled 0.05 USDC extra round-trip cost
-and quote haircuts. A risk limit counts negative closed results, charges
+Net returns include the modeled 0.025 USDC extra buy cost and 0.025 USDC
+extra sell cost (0.05 USDC total), and the baseline quote haircuts. Jupiter's
+route fees are already included in its quote, so are not deducted a second time.
+The reported fee basis points and available lamport fee estimates are retained
+as quote metadata, not converted into actual wallet costs. The no-wallet model
+cannot verify the user's fee payer, actual network/priority/rent costs or failed
+transactions. The extra costs are assumptions, not an exact fee forecast.
+The net proceeds target is 7 USDC on a 5 USDC swap input (2 USDC net profit).
+A conservative exit quote of at least 7.05 USDC therefore triggers take-profit.
+A subsequent quote can fall below the target; that result is recorded as
+target not reached and the exit still proceeds in the simulation. Timer and
+risk exits override the target, so it is not a guaranteed minimum payout. A risk limit counts negative closed results, charges
 unverified exits at full modeled exposure *for budget purposes only*, and
 reserves 5.05 USDC per open or newly admitted position. Positive results cannot
 offset realized gross losses in this budget. It intentionally blocks a new entry
