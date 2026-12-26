@@ -1,4 +1,4 @@
-# Early discovery / momentum pilot (V2)
+# Early discovery / momentum pilot (V3)
 
 **Simulation research only. Off by default.** The existing 30-second scanner,
 RugCheck, anti-dump entry gate, Jupiter quote model, database trade records,
@@ -91,7 +91,7 @@ quote availability. Telegram delivery itself can fail. Set
 market-data API request are required. The discovery pilot's existing byte
 and lookup limits, paper-trade model, and entry/exit rules are unchanged.
 
-## Creation-only account filter and paced budgets (V2)
+## Creation-only account filter and paced budgets (V2, historical; see V3 below)
 
 - The official Pump IDL lists the fixed mint-authority PDA in both
   `create` and `create_v2`, not the ordinary buy/sell instruction accounts.
@@ -127,3 +127,49 @@ and lookup limits, paper-trade model, and entry/exit rules are unchanged.
   Existing local SQLite persistence limitation remains; an ephemeral
   container may lose history and reset local reservations.
   No market scanner/paper-trading decision rules or trading credentials change.
+
+## Separate preliminary observation and verification (V3)
+
+The V2 health report showed 168/300 lookup reservations while only 4.10 MB
+had been reserved for that deployment. V3 separates the WebSocket worker
+from a small verification worker. Lookup exhaustion no longer closes the
+stream. The stream byte pacing/cap remains unchanged, and old usage
+counts if the local SQLite file persists.
+
+- The narrow mint-authority subscription stays. Decode only the documented
+  `CreateEvent` discriminator and bounded Borsh prefix from Program data
+  emitted inside a successfully completed Pump create frame (track invocation
+  nesting and successful notification status). Source:
+  https://github.com/pump-fun/pump-public-docs/blob/main/idl/pump.json
+  Do not read or follow metadata/URI. Log events can be missing, truncated,
+  CPI-only or malformed; the signature-only fallback is eligible for sparse
+  background verification, not a claimed mint match. Live decoding needs
+  production validation. Neither type of observation is a safety clearance.
+- Preliminary candidates and comparisons are labeled **UNVERIFIED**;
+  a preliminary receipt lead is not a verified lead. Store first receipt,
+  bounded candidate history (2 hours/12,000 rows, trim every minute of live
+  streaming), watchlist priorities and attempted signatures locally. No
+  preliminary candidate on its own generates a Telegram trade alert.
+- The existing scanner only queues verification priority after passing its
+  existing market/security watchlist filters. It does not wait for verification
+  or change entry criteria. The independent worker prioritizes recent
+  watchlist candidates by existing heuristic score, otherwise samples a fresh
+  decoded candidate (or signature-only fallback) at most once per 15 minutes.
+  Priorities expire in 10 minutes; background candidates must be <=120s old.
+  Verification requires the existing parsed Pump create instruction checks.
+  A decoded mint that disagrees with a successfully verified transaction
+  is marked rejected for that signature.
+- Persist a minimum 288-second interval between all lookup attempts, including
+  failed attempts and process restarts on the same SQLite file. Keep the same
+  300/day cap and cumulative 30-minute release schedule, reserve and select
+  atomically. The background interval is 900 seconds. This deliberately
+  trades verification coverage and speed for longevity; candidates may expire
+  before a verification slot. This is not a guaranteed earlier buy.
+- Health reports separate preliminary mint-event rows, signature-only
+  notifications, last event, verified launches and independent verifier/stream
+  state. Counts reset on restart. No claim about globally unique launches.
+- Existing local SQLite persistence limitations still apply: if an ephemeral
+  deployment loses the database, local counters/spacing reset. Provider
+  metering and the rest of the application's API usage are not covered by this
+  cap. Monitor actual Helius usage. No new credentials or spending increase.
+  No changes to price, security, paper entry, exit, fee or wallet rules.

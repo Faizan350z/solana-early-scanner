@@ -1,3 +1,4 @@
+import base64
 import json
 import tempfile
 import unittest
@@ -27,6 +28,24 @@ def instruction(program=p.PROGRAM, discriminator=next(iter(p.CREATE)), mint=MINT
 
 def transaction(ins,err=None):
     return {"meta":{"err":err,"innerInstructions":[]},"transaction":{"message":{"instructions":[ins]}},"blockTime":NOW-3}
+
+def event_data(mint=MINT):
+    prefix=p.CREATE_EVENT
+    for field in (b"Coin",b"C",b"https://invalid.example"):
+        prefix+=len(field).to_bytes(4,"little")+field
+    return "Program data: "+base64.b64encode(prefix+p.decode58(mint)+b"\0"*(3*32+5*8)).decode()
+    
+# Use actual 32-byte keys for the event fixtures (old synthetic mint shape
+# remains acceptable for parsed transaction fixtures).
+EVENT_MINT=p.encode58(bytes(range(1,33)))
+OTHER_MINT=p.encode58(bytes(range(2,34)))
+
+def notification(sig=SIG,mint=EVENT_MINT,logs=None):
+    if logs is None:
+        logs=[f"Program {p.PROGRAM} invoke [1]","Program log: Instruction: CreateV2",
+              event_data(mint),f"Program {p.PROGRAM} success"]
+    return {"method":"logsNotification","params":{"result":{"value":{"signature":sig,"err":None,"logs":logs}}}}
+
 
 class ProbeTests(unittest.TestCase):
     def test_opt_in(self):
@@ -65,92 +84,123 @@ class ProbeTests(unittest.TestCase):
             self.assertIn("-1s lead",p.launch_line(record,NOW+30))
             self.assertIn("not matched",p.launch_line(None,NOW))
 
-    def test_worker_subscribes_verifies_and_persists(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path=Path(tmp)/"probe.db"
-            p.init_db(path)
-            stop=Event()
-            ws=Mock()
-            ws.recv.return_value=json.dumps({"method":"logsNotification","params":{"result":{"value":
-                    {"signature":SIG,"err":None,"logs":["Program log: Instruction: Create"]}}}})
-            ctx=Mock()
-            ctx.__enter__=Mock(return_value=ws)
-            ctx.__exit__=Mock(return_value=False)
-            connector=Mock(return_value=ctx)
-            def rpc(key,sig):
-                self.assertEqual(sig,SIG)
-                stop.set()
-                return transaction(instruction())
-            p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=lambda:NOW,rpc=rpc,connector=connector)
-            sent=json.loads(ws.send.call_args.args[0])
-            self.assertEqual(sent["method"],"logsSubscribe")
-            self.assertEqual(sent["params"][0]["mentions"],[p.CREATION_ACCOUNT])
-            with p.connect_db(path) as db:
-                row=db.execute("SELECT mint,signature FROM launches").fetchone()
-                self.assertEqual(tuple(row),(MINT,SIG))
+    def test_decodes_event_only_in_successful_pump_create_frame(self):
+        self.assertEqual(p.event_candidates(notification()),(SIG,[EVENT_MINT]))
+        other="1"*32
+        for logs in [
+            [f"Program {other} invoke [1]","Program log: Instruction: CreateV2",event_data(EVENT_MINT),f"Program {other} success"],
+            [f"Program {p.PROGRAM} invoke [1]","Program log: Instruction: CreateV2",
+             f"Program {other} invoke [2]",event_data(EVENT_MINT),f"Program {other} success",f"Program {p.PROGRAM} success"],
+            [f"Program {p.PROGRAM} invoke [1]","Program log: Instruction: CreateV2",event_data(EVENT_MINT)],
+            [f"Program {p.PROGRAM} invoke [1]","Program log: Instruction: CreateV2",event_data(EVENT_MINT),f"Program {p.PROGRAM} failed: test"],
+            [f"Program {p.PROGRAM} invoke [1]","Program log: Instruction: CreateV2",
+             "Program data: "+base64.b64encode(p.CREATE_EVENT+b"\xff"*4).decode(),f"Program {p.PROGRAM} success"],
+        ]:
+            self.assertEqual(p.event_candidates(notification(logs=logs)),(SIG,[]))
+        rejected=notification()
+        rejected["params"]["result"]["value"]["err"]={"bad":1}
+        self.assertEqual(p.event_candidates(rejected),(None,[]))
 
-    def test_rpc_error_does_not_disconnect_stream(self):
+    def test_stream_records_without_using_lookup_budget(self):
         from runtime_health import Health
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"probe.db"
             p.init_db(path)
-            stop=Event()
+            start=NOW//86400*86400
+            # Entire today's lookup budget already spent.
+            self.assertTrue(p.reserve(path,start,"lookups",p.DAILY_LOOKUPS))
             health=Health()
-            ws=Mock()
-            def event(sig):
-                return json.dumps({"method":"logsNotification","params":{"result":{"value":
-                    {"signature":sig,"err":None,"logs":["Program log: Instruction: Create"]}}}})
-            ws.recv.side_effect=[event(SIG),event("D"*88)]
-            ctx=Mock()
-            ctx.__enter__=Mock(return_value=ws)
-            ctx.__exit__=Mock(return_value=False)
-            connector=Mock(return_value=ctx)
-            current=[NOW]
-            def clock():
-                current[0]+=3
-                return current[0]
-            def rpc(key,sig):
-                if sig==SIG:
-                    raise p.RPCError(-32015)
-                stop.set()
-                return transaction(instruction())
-            p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=clock,rpc=rpc,
-                     connector=connector,health=health)
-            self.assertEqual(connector.call_count,1)
-            self.assertEqual(ws.recv.call_count,2)
-            self.assertEqual(health.snapshot()["lookup_errors"],1)
-            self.assertEqual(health.snapshot()["launches"],1)
-            self.assertEqual(health.snapshot()["stream_errors"],0)
-
-    def test_rpc_rate_limit_keeps_stream_and_skips_until_cooldown(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path=Path(tmp)/"probe.db"
-            p.init_db(path)
             stop=Event()
             ws=Mock()
-            now=[NOW]
-            calls=[]
-            signatures=[SIG,"D"*88,"E"*88]
             def recv(timeout):
-                sig=signatures.pop(0)
-                now[0]+= 65 if sig=="E"*88 else 3
-                return json.dumps({"method":"logsNotification","params":{"result":{"value":
-                    {"signature":sig,"err":None,"logs":["Program log: Instruction: Create"]}}}})
+                stop.set()
+                return json.dumps(notification())
             ws.recv.side_effect=recv
             ctx=Mock()
             ctx.__enter__=Mock(return_value=ws)
             ctx.__exit__=Mock(return_value=False)
             connector=Mock(return_value=ctx)
-            def rpc(key,sig):
-                calls.append(sig)
-                if sig==SIG:
-                    raise p.RPCError(429)
-                stop.set()
-                return transaction(instruction())
-            p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=lambda:now[0],
-                     rpc=rpc,connector=connector)
-            self.assertEqual(calls,[SIG,"E"*88])
+            p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=lambda:start,connector=connector,health=health)
             self.assertEqual(connector.call_count,1)
+            sent=json.loads(ws.send.call_args.args[0])
+            self.assertEqual(sent["params"][0]["mentions"],[p.CREATION_ACCOUNT])
+            self.assertEqual(health.snapshot()["candidates"],1)
+            self.assertEqual(p.budget_snapshot(path,start)["lookups"],p.DAILY_LOOKUPS)
+            with p.connect_db(path) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM launches").fetchone()[0],0)
+
+    def test_candidates_not_verified_until_rpc_and_priority_selection(self):
+        from runtime_health import Health
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            self.assertEqual(p.save_candidates(path,SIG,[EVENT_MINT],NOW-30),1)
+            self.assertEqual(p.save_candidates(path,SIG,[EVENT_MINT],NOW-25),0)
+            p.save_candidates(path,"D"*88,[OTHER_MINT],NOW-10)
+            preliminary=p.observe_pools(path,[(POOL,EVENT_MINT,NOW-12)],NOW)[POOL]
+            self.assertIn("UNVERIFIED",p.launch_line(preliminary,NOW))
+            self.assertEqual(preliminary["received_at"],NOW-30)
+            p.prioritize(path,EVENT_MINT,7.5,NOW)
+            health=Health()
+            rpc=Mock(return_value=transaction(instruction(mint=EVENT_MINT)))
+            self.assertTrue(p.verify_once("secret",path,NOW,clock=lambda:NOW+1,rpc=rpc,health=health))
+            rpc.assert_called_once_with("secret",SIG)
+            matches=p.observe_pools(path,[(POOL,EVENT_MINT,NOW-12)],NOW+5)
+            self.assertIn("-1s lead",p.launch_line(matches[POOL],NOW+5))
+            self.assertEqual(health.snapshot()["launches"],1)
+            self.assertEqual(p.budget_snapshot(path,NOW)["lookups"],1)
+
+    def test_persistent_lookup_spacing_across_restart_and_prioritization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            p.save_candidates(path,SIG,[EVENT_MINT],NOW)
+            a,reason=p.claim_candidate(path,NOW)
+            self.assertEqual(reason,"background sample")
+            self.assertEqual(a["signature"],SIG)
+            p.save_candidates(path,"D"*88,[OTHER_MINT],NOW+10)
+            p.prioritize(path,OTHER_MINT,8,NOW+20)
+            p.init_db(path)
+            self.assertEqual(p.claim_candidate(path,NOW+287)[1],"lookup spacing")
+            b,reason=p.claim_candidate(path,NOW+288)
+            self.assertEqual(b["signature"],"D"*88)
+            self.assertEqual(reason,"prioritized pool")
+            self.assertEqual(p.budget_snapshot(path,NOW)["lookups"],2)
+            p.save_candidates(path,"E"*88,[EVENT_MINT],NOW+575)
+            self.assertEqual(p.claim_candidate(path,NOW+576)[1],"waiting for prioritized candidate")
+
+    def test_failed_lookup_isolated_and_mismatched_candidate_rejected(self):
+        from runtime_health import Health
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            health=Health()
+            p.save_candidates(path,SIG,[EVENT_MINT],NOW)
+            self.assertTrue(p.verify_once("secret",path,NOW,clock=lambda:NOW,rpc=Mock(side_effect=p.RPCError(429)),health=health))
+            self.assertEqual(health.snapshot()["lookup_errors"],1)
+            self.assertEqual(health.snapshot()["stream_errors"],0)
+            self.assertEqual(p.claim_candidate(path,NOW+10)[1],"lookup spacing")
+            p.save_candidates(path,"D"*88,[EVENT_MINT],NOW+300)
+            p.prioritize(path,EVENT_MINT,8,NOW+300)
+            self.assertTrue(p.verify_once("secret",path,NOW+300,clock=lambda:NOW+301,
+                rpc=Mock(return_value=transaction(instruction(mint=OTHER_MINT))),health=health))
+            with p.connect_db(path) as db:
+                self.assertEqual(db.execute("SELECT rejected FROM launch_candidates WHERE signature=?",("D"*88,)).fetchone()[0],1)
+                self.assertEqual(db.execute("SELECT mint FROM launches").fetchone()[0],OTHER_MINT)
+
+    def test_signature_only_fallback_is_not_preliminary_mint_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"probe.db"
+            p.init_db(path)
+            p.save_candidates(path,SIG,[],NOW)
+            self.assertEqual(p.observe_pools(path,[(POOL,EVENT_MINT,NOW)],NOW),{})
+            row,reason=p.claim_candidate(path,NOW)
+            self.assertEqual(row["mint"],"")
+            self.assertEqual(reason,"background sample")
+            # A replay containing a newly decoded mint cannot reset attempted state.
+            p.save_candidates(path,SIG,[EVENT_MINT],NOW+1)
+            with p.connect_db(path) as db:
+                self.assertEqual(db.execute("SELECT attempted FROM launch_candidates WHERE mint=?",(EVENT_MINT,)).fetchone()[0],1)
 
     def test_lookup_requests_version_one_and_sanitizes_rpc_error(self):
         from io import BytesIO
@@ -208,7 +258,7 @@ class ProbeTests(unittest.TestCase):
                 p.init_db(path)
                 self.assertTrue(p.reserve(path,start+86400,"bytes",100,paced=True))
 
-    def test_worker_pauses_without_connection_then_resumes(self):
+    def test_stream_byte_pause_without_connection_then_resumes(self):
         start=NOW//86400*86400
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"probe.db"
@@ -222,8 +272,10 @@ class ProbeTests(unittest.TestCase):
                 return stopped[0]
             stop.wait.side_effect=wait
             ws=Mock()
-            ws.recv.return_value=json.dumps({"method":"logsNotification","params":{"result":{"value":
-                    {"signature":SIG,"err":None,"logs":["Program log: Instruction: Create"]}}}})
+            def recv(timeout):
+                stopped[0]=True
+                return json.dumps(notification())
+            ws.recv.side_effect=recv
             ctx=Mock()
             ctx.__enter__=Mock(return_value=ws)
             ctx.__exit__=Mock(return_value=False)
@@ -231,16 +283,10 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(now[0],start+1800)
                 return ctx
             connector=Mock(side_effect=connect)
-            def rpc(key,sig):
-                stopped[0]=True
-                return transaction(instruction())
-            with patch.object(p,"DAILY_LOOKUPS",48):
-                self.assertTrue(p.reserve(path,start,"lookups",1,paced=True))
-                p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=lambda:now[0],
-                         rpc=rpc,connector=connector)
-                self.assertEqual(connector.call_count,1)
-                self.assertEqual(p.budget_snapshot(path,now[0])["lookups"],2)
-                self.assertEqual(stop.wait.call_args_list[0].args[0],1800)
+            self.assertTrue(p.reserve(path,start,"bytes",p.paced_limit(start,p.DAILY_BYTES),paced=True))
+            p.worker({"HELIUS_API_KEY":"test-secret"},path,stop,clock=lambda:now[0],connector=connector)
+            self.assertEqual(connector.call_count,1)
+            self.assertEqual(stop.wait.call_args_list[0].args[0],1800)
 
     def test_byte_reservation_is_atomic_and_released_over_day(self):
         start=NOW//86400*86400

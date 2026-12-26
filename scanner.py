@@ -516,7 +516,12 @@ def main():
                     price_text = "unknown"
                 launch_summary = ""
                 if os.environ.get("EARLY_DISCOVERY_ENABLED", "").lower() == "true":
-                    from launch_probe import launch_line
+                    from launch_probe import launch_line, prioritize
+                    if discovery_path:
+                        try:
+                            prioritize(discovery_path,mint,potential,datetime.now(timezone.utc).timestamp())
+                        except Exception as exc:
+                            print(f"Launch verification priority unavailable: {type(exc).__name__}",flush=True)
                     launch_summary = launch_line(launch_matches.get(pool_address), datetime.now(timezone.utc).timestamp()) + "\n"
                 message = (
                     "🔎 WATCHLIST — WAIT (entry not approved)\n"

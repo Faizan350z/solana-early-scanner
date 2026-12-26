@@ -82,6 +82,7 @@ def main():
     paper_thread = None
     discovery_thread = None
     discovery_db = None
+    verification_thread = None
     health = runtime_health.Health()
     health_thread = None
     consecutive_failures = 0
@@ -93,6 +94,9 @@ def main():
             discovery_thread = Thread(target=launch_probe.worker,
                 args=(env, discovery_db, paper_stop), kwargs={"health":health}, daemon=True, name="early-discovery")
             discovery_thread.start()
+            verification_thread = Thread(target=launch_probe.verification_worker,
+                args=(env, discovery_db, paper_stop), kwargs={"health":health}, daemon=True, name="launch-verification")
+            verification_thread.start()
         except Exception as exc:
             env["EARLY_DISCOVERY_ENABLED"] = "false"
             health.discovery("initialization failed")
@@ -104,7 +108,8 @@ def main():
     if runtime_health.enabled(env):
         health_thread = Thread(target=runtime_health.worker,
                                args=(env,health,paper_thread,discovery_thread,paper_stop),
-                               kwargs={"discovery_db": discovery_db if discovery_thread else None},
+                               kwargs={"discovery_db": discovery_db if discovery_thread else None,
+                                       "verification_thread":verification_thread},
                                daemon=True,name="scanner-health")
         health_thread.start()
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -133,6 +138,8 @@ def main():
                 paper_thread.join(timeout=5)
             if discovery_thread:
                 discovery_thread.join(timeout=5)
+            if verification_thread:
+                verification_thread.join(timeout=5)
             if health_thread:
                 health_thread.join(timeout=5)
 

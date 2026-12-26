@@ -49,3 +49,14 @@ class HealthTests(unittest.TestCase):
             self.assertIn("Lookup reserved: 1/300 (released 6)",msg)
             self.assertIn("Local discovery budget: unavailable",
                           h.report(h.Health(),None,None,now=0,discovery_db=path.with_name("missing.db")))
+
+    def test_independent_stream_and_verifier_health(self):
+        health=h.Health()
+        health.discovery("stream live","candidates",1000,count=3)
+        health.discovery("stream live","signature_only",1001)
+        health.verification("lookup budget paced")
+        msg=h.report(health,None,None,now=1010)
+        self.assertIn("Early discovery: stream live",msg)
+        self.assertIn("Preliminary mint events (unverified): 3 | Signature only: 1",msg)
+        self.assertIn("Verification: lookup budget paced",msg)
+        self.assertIn("Launches verified: 0",msg)
