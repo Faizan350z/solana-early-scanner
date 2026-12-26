@@ -102,7 +102,7 @@ class IntegrationTests(unittest.TestCase):
                 self.assertTrue(all("DEVELOPER:" not in e and "Creator (RugCheck)" not in e and "Creator unknown" not in e for e in events))
                 self.assertEqual(len(json.loads(queue.read_text())), 5)
                 self.assertEqual(len(json.loads(scanner.whale_queue_path().read_text())), 2)
-                self.assertTrue(all("Large-trade" not in e and "PROFIT POTENTIAL" in e for e in events))
+                self.assertTrue(all("Large-trade" not in e and "OPPORTUNITY SCORE" in e for e in events))
                 self.assertIn("\n\n", events[0])
                 followup.main()
                 self.assertEqual(lookup.call_count, 2)
@@ -110,7 +110,7 @@ class IntegrationTests(unittest.TestCase):
                 self.assertTrue(any("History unavailable" in e for e in events[5:]))
                 self.assertTrue(any("per-run wallet limit" in e for e in events[5:]))
                 self.assertTrue(any("Creator unknown" in e for e in events[5:]))
-                self.assertTrue(all("PROFIT POTENTIAL" in e and "/10" in e for e in events[5:]))
+                self.assertTrue(all("OPPORTUNITY SCORE" in e and "/10" in e for e in events[5:]))
                 self.assertTrue(any("Token: Test Coin (TEST)" in e and "fomo.family/coin?address=mint1" in e for e in events[5:]))
                 self.assertTrue(all("Pool age at discovery" in e for e in events[5:]))
                 scanner.main()
@@ -142,7 +142,7 @@ class IntegrationTests(unittest.TestCase):
                 messages = [call.args[0] for call in send.call_args_list]
                 self.assertTrue(any("CA: qualified" in m for m in messages))
                 self.assertTrue(any("CA: weak" in m and "5.6/10 (minimum 5)" in m for m in messages))
-                self.assertTrue(all("PROFIT POTENTIAL" in m and "not a win probability" in m for m in messages))
+                self.assertTrue(all("OPPORTUNITY SCORE" in m and "not a win probability" in m for m in messages))
                 self.assertEqual(set(json.loads(scanner.STATE.read_text())["sent"]), {"qualified:solana_pool0", "weak:solana_pool1"})
 
     def test_fast_candidate_alert_not_blocked_by_slow_lookup(self):
@@ -269,3 +269,4 @@ class IntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

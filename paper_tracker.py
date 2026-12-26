@@ -8,6 +8,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
+import entry_guard
 
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 QUOTE_URL = "https://api.jup.ag/swap/v2/order"
@@ -24,7 +25,7 @@ def enabled(env):
     return env.get("PAPER_TRACKER_ENABLED", "").lower() == "true"
 
 
-def record_signal(mint, name, pool, score, *, cwd=None, now=None):
+def record_signal(mint, name, pool, score, *, cwd=None, now=None, entry_context=None):
     """Atomic local handoff after Telegram accepted the primary alert."""
     if not MINT.fullmatch(mint) or mint == USDC:
         return
@@ -34,7 +35,8 @@ def record_signal(mint, name, pool, score, *, cwd=None, now=None):
         print("Paper tracker spool full; signal not recorded.", flush=True)
         return
     event = {"mint": mint, "name": " ".join(str(name).split())[:80], "pool": pool,
-             "score": float(score), "alert_at": time.time() if now is None else now}
+             "score": float(score), "alert_at": time.time() if now is None else now,
+             "entry_context": entry_context, "strategy": "guard_v1"}
     name_id = uuid4().hex
     tmp = root / (name_id + ".tmp")
     tmp.write_text(json.dumps(event), encoding="utf-8")
@@ -121,7 +123,7 @@ class Store:
 
     def due(self, now):
         rows = self.execute("""SELECT payload FROM paper_v1_positions
-            WHERE status IN ('entry','open') AND due <= ? ORDER BY due LIMIT 20""",
+            WHERE status IN ('entry','open') AND due <= ? ORDER BY CASE WHEN status='open' THEN 0 ELSE 1 END, due LIMIT 20""",
                             (now,)).fetchall()
         self.connection.commit()
         return [json.loads(row[0]) for row in rows]
@@ -136,17 +138,23 @@ class Store:
                         ON CONFLICT(id) DO NOTHING""", (key, message))
         self.connection.commit()
 
-    def summary(self):
-        rows = self.execute("""SELECT status, COUNT(*),
-                    SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END)
-                    FROM paper_v1_positions GROUP BY status""").fetchall()
+    def summary(self, strategy=None):
+        query = """SELECT status, COUNT(*), SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END)
+                   FROM paper_v1_positions"""
+        params = ()
+        if strategy is not None:
+            selector = "payload::jsonb ->> 'strategy'" if self.postgres else "json_extract(payload, '$.strategy')"
+            query += " WHERE COALESCE(" + selector + ", 'legacy') = ?"
+            params = (strategy,)
+        rows = self.execute(query + " GROUP BY status", params).fetchall()
         self.connection.commit()
         counts = {status: (int(n), int(w or 0)) for status, n, w in rows}
         closed, wins = counts.get("closed", (0, 0))
         no_exit = counts.get("exit_unavailable", (0, 0))[0]
         no_entry = counts.get("entry_unavailable", (0, 0))[0]
         return {"closed": closed, "wins": wins, "no_exit": no_exit, "no_entry": no_entry,
-                "open": counts.get("open", (0, 0))[0], "pending": counts.get("entry", (0, 0))[0]}
+                "open": counts.get("open", (0, 0))[0], "pending": counts.get("entry", (0, 0))[0],
+                "blocked": counts.get("entry_blocked", (0, 0))[0]}
 
     def next_message(self):
         row = self.execute("SELECT id,message FROM paper_v1_outbox ORDER BY id LIMIT 1").fetchone()
@@ -187,7 +195,7 @@ def pnl_line(pnl):
     return f"{pnl / 1_000_000:+.3f} USDC ({pnl / SIZE * 100:+.2f}%)"
 
 
-def format_stats(stats):
+def format_stats(stats, strategy=None):
     closed, wins = stats["closed"], stats["wins"]
     entered = closed + stats["no_exit"]
     reported = f"{100*wins/closed:.1f}%" if closed else "N/A"
@@ -197,7 +205,8 @@ def format_stats(stats):
             f"Resolved-only simulated win rate: {reported}\n"
             f"Confirmed positive / all finished entries: {conservative}\n"
             f"No exit quote: {stats['no_exit']} | No entry quote: {stats['no_entry']}\n"
-            f"Still tracking: {stats['open'] + stats['pending']}\n"
+            f"Entry gate blocked: {stats.get('blocked', 0)} | Still tracking: {stats['open'] + stats['pending']}\n" +
+            (f"Strategy: {strategy}\n" if strategy else "Totals include legacy and guarded strategy outcomes.\n") +
             "Historical paper results only; not odds for the next coin.")
 
 
@@ -208,16 +217,41 @@ def header(data, label):
             f"5 USDC simulation | No real trade\n")
 
 
-def process_position(store, quote, data, now, *, clock=time.time):
+def block_entry(store, data, decision):
+    data.update(status="entry_blocked", due=0, entry_decision=decision, strategy="guard_v1")
+    store.save(data, (data["mint"] + ":guard", header(data, "ENTRY " + decision["status"]) +
+               "; ".join(decision["reasons"]) +
+               "\nNo simulated purchase. Experimental entry filter."))
+
+
+def process_position(store, quote, data, now, *, clock=time.time, guard=entry_guard.check_entry):
     """One due action. Never backfill missing prices with later quotes."""
     stage = data["stage"]
     deadline = data["alert_at"] if stage == 0 else data["entry_at"] + stage * 60
     try:
         if now > deadline + GRACE:
             raise QuoteUnavailable("Quote window missed")
+        if stage == 0:
+            decision = guard(data, clock=clock)
+            if decision["status"] != "PASS":
+                block_entry(store, data, decision)
+                return
+            data["entry_decision"] = decision
+            data["strategy"] = "guard_v1"
+            if clock() > deadline + GRACE:
+                raise QuoteUnavailable("Entry gate window missed")
         amount = SIZE if stage == 0 else data["token_amount"]
         direction = (USDC, data["mint"]) if stage == 0 else (data["mint"], USDC)
         out = quote.quote(*direction, amount)
+        if stage == 0:
+            if clock() > deadline + GRACE:
+                raise QuoteUnavailable("Entry quote arrived after window")
+            reverse = quote.quote(data["mint"], USDC, out)
+            decision = entry_guard.round_trip_gate(SIZE, reverse, EXTRA_COST)
+            if decision["status"] != "PASS":
+                block_entry(store, data, decision)
+                return
+            data["entry_round_trip_usdc"] = reverse
         measured = clock()
         if measured > deadline + GRACE:
             raise QuoteUnavailable("Quote arrived after window")
@@ -234,12 +268,13 @@ def process_position(store, quote, data, now, *, clock=time.time):
                        f"{reason}. No simulated entry; not counted as a trade."))
         elif stage == HORIZON // 60:
             data.update(status="exit_unavailable", due=0)
-            stats = store.summary()
+            strategy = data.get("strategy", "legacy")
+            stats = store.summary(strategy)
             stats["no_exit"] += 1
             stats["open"] -= 1
             store.save(data, (data["mint"] + ":final-none", header(data, "NO FIVE-MINUTE EXIT QUOTE") +
                        f"{reason}. Exit unverified; not treated as a confirmed profit or realized loss.\n" +
-                       format_stats(stats)))
+                       format_stats(stats, strategy)))
         else:
             data["samples"].append({"minute": stage, "unavailable": reason})
             data.update(stage=stage+1, due=data["entry_at"]+(stage+1)*60)
@@ -248,14 +283,17 @@ def process_position(store, quote, data, now, *, clock=time.time):
 
     if stage == 0:
         data.update(status="open", stage=1, token_amount=out, entry_at=measured, due=measured+60)
-        store.save(data)
+        store.save(data, (data["mint"] + ":approved", header(data, "GUARDED PAPER ENTRY") +
+                   f"Immediate modeled round trip: {pnl_line(pnl_usdc(data['entry_round_trip_usdc']))}\n"
+                   "Pre-migration sales, linked funding and launch concentration remain unverified. Not a buy signal."))
         return
 
     pnl = pnl_usdc(out)
     data["samples"].append({"minute": stage, "at": measured, "exit_amount": out, "pnl": pnl})
     if stage == HORIZON // 60:
         data.update(status="closed", due=0, pnl=pnl)
-        stats = store.summary()
+        strategy = data.get("strategy", "legacy")
+        stats = store.summary(strategy)
         stats["closed"] += 1
         stats["wins"] += int(pnl > 0)
         stats["open"] -= 1
@@ -266,7 +304,7 @@ def process_position(store, quote, data, now, *, clock=time.time):
                 f"Exit at {measured-data['entry_at']:.1f}s\n"
                 "Model: 1% slippage haircut per leg + 0.05 USDC estimated extra round-trip cost. "
                 "Actual fills, FOMO fees, rent, network fees and taxes may differ.\n" +
-                format_stats(stats))
+                format_stats(stats, strategy))
         store.save(data, (data["mint"] + ":final", text))
     else:
         data.update(stage=stage+1, due=data["entry_at"]+(stage+1)*60)
@@ -318,9 +356,14 @@ def worker_loop(env, cwd, stop):
                 store = open_store(env["PAPER_DATABASE_URL"])
                 print("Paper tracker persistent database connected.", flush=True)
             ingest_spool(store, cwd)
+            new_entry_checked = False
             for data in store.due(time.time()):
                 if stop.is_set():
                     break
+                if data["status"] == "entry":
+                    if new_entry_checked:
+                        break
+                    new_entry_checked = True
                 process_position(store, quote, data, time.time())
             row = store.next_message()
             if row and send_notification(env["DEV_TELEGRAM_BOT_TOKEN"], env["DEV_TELEGRAM_CHAT_ID"], row[1]):
@@ -339,3 +382,4 @@ def worker_loop(env, cwd, stop):
         stop.wait(3)
     if store is not None:
         store.close()
+

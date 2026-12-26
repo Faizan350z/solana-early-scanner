@@ -25,3 +25,33 @@ Paper tracker persistent database connected.
 The tracker saves entries, quote samples, final results and pending notifications in PostgreSQL. The scanner hands alerts to a local spool before database import; a container replacement during that short interval can lose unimported alerts. The spool has a hard limit and logs if it fills. A database or API outage can produce unavailable outcomes; the scanner remains active. No external service has been provisioned or tested by the automated offline tests.
 
 For reliable comparisons, collect a substantial forward-test sample and review missing entry/exit counts before considering a score threshold. Do not treat a small sample as evidence of a 50% future win probability.
+
+
+## Guarded entry experiment (guard_v1)
+
+Primary Telegram notifications remain **watchlist alerts**, not entry approval. The
+paper worker now rejects entries with missing or stale context, reported security
+warnings, thin/high-turnover ultra-new pools, material price/liquidity deterioration,
+creator-address sales seen in the sampled pool, sell-dominated recent flow, or large
+sales relative to liquidity. It obtains a matched-pool price/liquidity observation
+and recent pool trades before requesting the existing quote-only Jupiter entry.
+A reverse quote for the modeled acquired amount must also return; estimated
+round-trip loss greater than 8% (including the existing extra cost assumption)
+blocks entry. All numerical thresholds are experimental and unbacktested.
+
+A WAIT or AVOID is terminal for that candidate's paper entry, persisted as
+`entry_blocked` with reasons and reported via the existing developer/paper bot.
+Missing or expired quotes remain `entry_unavailable`. Existing open simulations
+continue; existing history is not overwritten. New records contain
+`strategy: guard_v1`, and report statistics use the record’s strategy (legacy or guard_v1). General totals
+remain available from Store.summary() without a strategy filter. Existing pending
+events without guard context cannot open. The paper worker prioritizes due exits
+before new entries and checks at most one pending entry per worker cycle; extra API reads may delay other jobs or exhaust rate budgets.
+No additional credentials or database migrations are required.
+
+Scope: pool observations are bounded samples. Creator-specific swaps outside
+the pool, launch-time holder concentration, linked-wallet ownership, historical
+creator profitability and live transaction execution remain unverified; PASS only
+means the selected checks did not trigger. A watched sale is not proof of a rug.
+This change does not add live execution or a guaranteed emergency exit, nor does
+it change the one-minute sample / five-minute simulated exit horizon.
