@@ -18,6 +18,14 @@ WINDOW=120
 GRACE=30
 TARGETS=(60,180,300)
 POLICY=replace(strat.POLICY,sample_seconds=30)
+FAST_POLICY=replace(strat.POLICY,sample_seconds=10)
+FAST_MAX_QUOTES=30
+
+def fast_enabled(env):
+    return env.get("RECOVERY_FAST_MONITOR_ENABLED","true").strip().lower()=="true"
+
+def policy_for(s):
+    return FAST_POLICY if s.get("monitor_version")==2 else POLICY
 ACTIVE=("open","exit_pending")
 
 
@@ -101,8 +109,9 @@ def recovery_check(data, prior, *, clock=time.time, market_fetch=guard.fetch_mar
 
 
 class Recovery:
-    def __init__(self,store):
+    def __init__(self,store,fast=False):
         self.store=store
+        self.fast=fast
         store.execute("""CREATE TABLE IF NOT EXISTS recovery_paper_v1 (
             mint TEXT PRIMARY KEY, status TEXT NOT NULL, admitted_at DOUBLE PRECISION NOT NULL,
             due DOUBLE PRECISION NOT NULL, payload TEXT NOT NULL)""")
@@ -122,6 +131,7 @@ class Recovery:
                                  (day_start(now),)).fetchone()[0]
         s={"mint":data["mint"],"name":data["name"],"pool":data["pool"],"entry_context":data["entry_context"],
            "blocked_reason":decision["reasons"][0],"admitted_at":now,"due":now,"status":"tracking",
+           "monitor_version":2 if self.fast else 1,
            "reference":"pending","reference_samples":{},"reference_stage":0,
            "recheck_at":now+RECHECK,"checks":0,"prior":None,"recovery_state":None,
            "recheck_done":False,"quote_count":0,"last_reason":"not yet reviewed"}
@@ -182,6 +192,7 @@ class Recovery:
         prior=[json.loads(row[0]) for row in self.store.execute(
             "SELECT payload FROM recovery_paper_v1 WHERE status='finished' AND admitted_at>=? AND admitted_at<? AND mint!=?",
             (start,start+86400,s["mint"])).fetchall()]
+        prior=[g for g in prior if g.get("monitor_version",1)==s.get("monitor_version",1)]
         complete=unknown=entries=0
         total=0
         ref_count=ref_total=0
@@ -200,15 +211,19 @@ class Recovery:
             if reference is not None:
                 ref_count+=1
                 ref_total+=reference
-        totals=(f"\nUTC-day recovery: {entries} entries | {complete} known cohorts, {unknown} unknown | "
+        totals=(f"\nUTC-day same-version recovery: {entries} entries | {complete} known cohorts, {unknown} unknown | "
                 f"net {total/1e6:+.3f} USDC (known only). Strict $0 on same blocked cohort. "
                 f"5m reference: {ref_count}/{len(prior)+1} quoted, {ref_total/1e6:+.3f} USDC known sum.")
-        self.notify(s,"RESULT","Recovery: "+outcome+"\nStrict: no entry ($0 P/L)\nRejected reference: "+" | ".join(values)+
+        if r and r.get("trigger_pnl") is not None and r.get("status")=="closed":
+            outcome+=f" | Quote change after trigger: {money(r['pnl']-r['trigger_pnl'])}"
+        if r and "max_observation_gap" in r:
+            outcome+=f" | Max observed gap {r['max_observation_gap']:.1f}s"
+        self.notify(s,"RESULT","Recovery: "+outcome+f" | V{s.get('monitor_version',1)}"+"\nStrict: no entry ($0 P/L)\nRejected reference: "+" | ".join(values)+
                     "\nReference is hypothetical, not permission to buy. "
                     "Separate horizons; 1% haircut/leg + 0.05 USDC estimated extra costs. Quotes, not fills."+totals)
 
     def take_quote(self,s,quote,input_mint,output_mint,amount,quote_error):
-        if s["quote_count"]>=MAX_QUOTES:
+        if s["quote_count"] >= (FAST_MAX_QUOTES if s.get("monitor_version")==2 else MAX_QUOTES):
             raise quote_error("Recovery quote cap")
         s["quote_count"]+=1
         self.save(s)  # reserve before request; under same global paper worker lock
@@ -223,6 +238,7 @@ class Recovery:
         if self.primary_busy():
             return False
         r=s["recovery_state"]
+        policy=policy_for(s)
         if r and r["status"] in ACTIVE and r["due"]<=now:
             amount=None
             expired=(r["status"]=="open" and now>r["hold_until"]+GRACE or
@@ -233,12 +249,14 @@ class Recovery:
                 except quote_error:
                     pass
             measured=clock()
+            r["max_observation_gap"]=max(r.get("max_observation_gap",0), measured-r["last_at"])
             if r["status"]=="open" and measured>r["hold_until"]+GRACE:
                 r.update(status="exit_unavailable",due=0,trigger="MISSED_MONITORING_WINDOW")
             else:
-                action=strat.advance(r,amount,measured,POLICY)
+                action=strat.advance(r,amount,measured,policy)
                 if action=="trigger":
-                    self.notify(s,"EXIT TRIGGER",r["trigger"]+" | Rechecking fresh quote; no fill assumed.")
+                    r["trigger_pnl"]=strat.pnl(amount) if amount is not None else None
+                    self.notify(s,"EXIT TRIGGER",r["trigger"]+" | "+(money(r["trigger_pnl"]) if amount is not None else "Quote unavailable")+" | Rechecking fresh quote; no fill assumed.")
             self.schedule(s)
             return True
         if s["reference"]=="pending":
@@ -294,10 +312,10 @@ class Recovery:
                         measured=clock()
                         if measured>deadline or guard.round_trip_gate(strat.SIZE,reverse,strat.EXTRA_COST)["status"]!="PASS":
                             raise quote_error("Late or excessive round-trip cost")
-                        s["recovery_state"]=strat.initial(s["mint"],s["name"],amount,measured,reverse,POLICY)
-                        s["recovery_state"]["strategy"]="recovery_v1"
+                        s["recovery_state"]=strat.initial(s["mint"],s["name"],amount,measured,reverse,policy)
+                        s["recovery_state"]["strategy"]="recovery_v"+str(s.get("monitor_version",1))
                         s["recheck_done"]=True
-                        self.notify(s,"SIMULATED ENTRY",f"Recovered after {measured-s['admitted_at']:.0f}s | +15% target | 3 min max plan | 30s checks | -10% stop trigger")
+                        self.notify(s,"SIMULATED ENTRY",f"Recovered after {measured-s['admitted_at']:.0f}s | +15% target | 3 min max plan | ~{policy.sample_seconds}s exit checks | -10% stop trigger")
                     except quote_error:
                         s["last_reason"]="Recovery quote missing, late, or excessive modeled cost"
                         s["recheck_done"]=True

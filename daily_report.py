@@ -1,0 +1,114 @@
+"""Durable daily, quote-only Telegram summaries, with no extra market requests."""
+import json
+from collections import Counter
+from datetime import datetime, timezone
+
+import auto_strategy as strat
+
+DAY = 86400
+REPORT_OFFSET = 4 * 3600  # 08:00 UAE, previous UTC day closed
+TARGETS = strat.COMPARISON_BPS
+
+
+def money(value):
+    return f"{value / 1e6:+.3f} USDC"
+
+
+def init(store):
+    store.execute("CREATE TABLE IF NOT EXISTS paper_daily_reports (day BIGINT PRIMARY KEY)")
+    store.connection.commit()
+
+
+def base_rows(store, start, end):
+    # Existing records carry the alert timestamp even for blocked/no-quote entries.
+    stamp = ("CAST(payload::jsonb ->> 'alert_at' AS DOUBLE PRECISION)" if store.postgres
+             else "json_extract(payload, '$.alert_at')")
+    return [json.loads(row[0]) for row in store.execute(
+        "SELECT payload FROM paper_v1_positions WHERE " + stamp + " >= ? AND " + stamp + " < ?",
+        (start, end)).fetchall()]
+
+
+def build(store, start):
+    end = start + DAY
+    date = datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d")
+    rows = [r for r in base_rows(store, start, end) if r.get("strategy") == "guard_v1"]
+    counts = Counter(r["status"] for r in rows)
+    closed = [r for r in rows if r["status"] == "closed"]
+    wins = sum(r["pnl"] > 0 for r in closed)
+    reasons = Counter((r.get("entry_decision", {}).get("reasons") or ["Unknown"])[0]
+                      for r in rows if r["status"] == "entry_blocked")
+    diagnostics = [r.get("entry_decision", {}).get("diagnostics", {}) for r in rows]
+    errors = Counter(d.get("phase", "unknown") for d in diagnostics if d.get("error_type"))
+    trade_samples = [d["recent_rows"] for d in diagnostics if "recent_rows" in d]
+    lines = [
+        f"📊 PAPER DAILY REPORT — {date} UTC",
+        "5 USDC per simulated entry | No real trades",
+        f"Strict 5m (alert-day): {len(rows)} unique token records | {counts['entry_blocked']} blocked",
+        f"Quoted exits: {len(closed)} | Positive: {wins} | Known net: {money(sum(r['pnl'] for r in closed))}",
+        f"Missing entry/exit quotes: {counts['entry_unavailable']}/{counts['exit_unavailable']} | Pending/open: {counts['entry']+counts['open']}",
+    ]
+    if reasons:
+        lines.append("Top block reasons: " + "; ".join(f"{k} ({v})" for k,v in reasons.most_common(4)))
+    if trade_samples:
+        lines.append(f"Trade diagnostics: {len(trade_samples)} sampled checks | {sum(n<3 for n in trade_samples)} with fewer than 3 recent rows")
+    if errors:
+        lines.append("Fetch/analysis errors: " + "; ".join(f"{k}: {v}" for k,v in errors.most_common()))
+    if store.shadow is not None:
+        groups = store.execute("SELECT status,payload FROM auto_shadow_v1 WHERE entry_at>=? AND entry_at<?",
+                               (start,end)).fetchall()
+        totals = dict.fromkeys(TARGETS,0)
+        matched = incomplete = pending = skipped = legacy = 0
+        for status,raw in groups:
+            group = json.loads(raw)
+            if status == "skipped":
+                skipped += 1
+                continue
+            states = [group, *group.get("comparisons",{}).values()]
+            variants = {(v["target_net_return"]-strat.SIZE)*10000//strat.SIZE:v for v in states}
+            if set(variants) != set(totals):
+                legacy += 1
+            elif status in ("open","exit_pending"):
+                pending += 1
+            elif any(v["status"] != "closed" for v in variants.values()):
+                incomplete += 1
+            else:
+                matched += 1
+                for target,v in variants.items():
+                    totals[target] += v["pnl"]
+        lines.append(f"Auto exits (entry-day): {matched} matched | {incomplete} incomplete | {pending} pending | {skipped} skipped | {legacy} legacy")
+        if matched:
+            lines.append(" | ".join(f"+{t/100:g}%: {money(v)}" for t,v in totals.items()))
+    if store.recovery is not None:
+        groups = [json.loads(r[0]) for r in store.execute(
+            "SELECT payload FROM recovery_paper_v1 WHERE admitted_at>=? AND admitted_at<?",
+            (start,end)).fetchall()]
+        for version in (1,2):
+            cohort = [g for g in groups if g.get("monitor_version",1)==version]
+            if not cohort:
+                continue
+            finished = [g for g in cohort if g["status"]=="finished"]
+            entries = [g["recovery_state"] for g in finished if g.get("recovery_state")]
+            quoted = [r for r in entries if r["status"]=="closed"]
+            ref = [g.get("reference_samples",{}).get("300",{}).get("pnl") for g in finished]
+            ref = [p for p in ref if p is not None]
+            lines.append(f"Recovery V{version} (admission-day): {len(finished)} finished | {len(entries)} entries | {len(quoted)} quoted | {len(entries)-len(quoted)} unknown | {sum(g['status']=='tracking' for g in cohort)} pending | {sum(g['status']=='skipped' for g in cohort)} skipped")
+            lines.append(f"Known net: {money(sum(r['pnl'] for r in quoted))} | Strict $0 | Rejected 5m reference {len(ref)}/{len(finished)}: {money(sum(ref))}")
+    lines.append("Known quote totals only; missing outcomes are not zero. Alternatives are not additive. Not actual fills or a profitability guarantee.")
+    return "\n".join(lines)
+
+
+def enqueue(store, now):
+    """At most one durable report per UTC day. Retry outbox delivery on failure."""
+    today = int(now)//DAY*DAY
+    if now < today + REPORT_OFFSET:
+        return False
+    start = today-DAY
+    key = f"daily-report:{start}"
+    result = store.execute("INSERT INTO paper_daily_reports(day) VALUES(?) ON CONFLICT(day) DO NOTHING",(start,))
+    if result.rowcount != 1:
+        store.connection.commit()
+        return False
+    message = build(store,start)
+    store.execute("INSERT INTO paper_v1_outbox(id,message) VALUES(?,?) ON CONFLICT(id) DO NOTHING",(key,message))
+    store.connection.commit()
+    return True

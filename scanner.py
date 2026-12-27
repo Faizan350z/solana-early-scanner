@@ -272,13 +272,15 @@ def format_rugcheck(mint, check=None):
 
 def load_state():
     try:
-        return set(json.loads(STATE.read_text()).get("sent", []))
+        return dict.fromkeys(key for key in json.loads(STATE.read_text()).get("sent", []) if isinstance(key,str))
     except Exception:
-        return set()
+        return {}
 
 def save_state(sent):
     # Keep a bounded recent history so the state file stays small.
-    STATE.write_text(json.dumps({"sent": list(sent)[-1500:]}, indent=2))
+    tmp=STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"sent": list(sent)[-1500:]}, indent=2))
+    tmp.replace(STATE)
 
 def included_token_address(pool):
     rel = (pool.get("relationships") or {}).get("base_token") or {}
@@ -354,6 +356,7 @@ def main():
         return
 
     sent = load_state()
+    sent_mints = {key.split(":", 1)[0] for key in sent}
     try:
         payload = get_json(f"{GT}/networks/solana/new_pools?include=base_token&page=1")
     except Exception as exc:
@@ -424,7 +427,7 @@ def main():
             continue
 
         key = f"{mint}:{pool_id}"
-        if key in sent:
+        if mint in sent_mints:
             continue
 
         base_id = (
@@ -459,8 +462,8 @@ def main():
     checked_keys = set()
     unique_candidates = []
     for candidate in candidates:
-        if candidate["key"] not in checked_keys:
-            checked_keys.add(candidate["key"])
+        if candidate["mint"] not in checked_keys:
+            checked_keys.add(candidate["mint"])
             unique_candidates.append(candidate)
     candidates = unique_candidates
 
@@ -552,7 +555,8 @@ def main():
                         })
                     except Exception as exc:
                         print(f"Paper tracker handoff failed: {type(exc).__name__}")
-                sent.add(key)
+                sent[key]=None
+                sent_mints.add(mint)
                 save_state(sent)
                 delivered += 1
                 if not developer_enabled:

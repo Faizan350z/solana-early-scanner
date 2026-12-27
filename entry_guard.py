@@ -145,18 +145,28 @@ def known_trade_danger(sample,recent,liquidity):
 def check_entry(data, *, clock=time.time, market_fetch=fetch_market,
                 trade_fetch=whale_tracker.fetch_trades):
     context = data.get("entry_context")
+    started=clock()
+    phase="snapshot"
     try:
         first = snapshot_gate(context, clock())
         if first["status"] != "PASS":
             return first
+        phase="market"
         market = market_fetch(data["mint"], data["pool"])
         observed = market_gate(context, market)
         if observed["status"] != "PASS":
             return observed
+        phase="trades"
+        trade_started=clock()
         rows = trade_fetch(data["pool"])
         now = datetime.fromtimestamp(clock(), timezone.utc)
         sample,recent=trade_observations(rows,data,market["liquidity"],now)
+        phase="trade_analysis"
         decision=trades_gate(sample,recent,market["liquidity"])
+        decision["diagnostics"]={"phase":phase,"elapsed_s":max(0,clock()-started),
+            "trade_fetch_s":max(0,now.timestamp()-trade_started),
+            "sample_rows":sample["rows_checked"],"recent_rows":recent["rows_checked"],
+            "recent_unusable":recent["unusable"],"recent_flagged":recent["flagged"]}
         # Original decision is unchanged. Only explicitly temporary trade reasons
         # without known concurrent creator/whale risk qualify for recovery research.
         if (decision["reasons"] and decision["reasons"][0] in RECOVERY_REASONS
@@ -166,8 +176,11 @@ def check_entry(data, *, clock=time.time, market_fetch=fetch_market,
         if decision["status"] == "PASS":
             decision["limitations"] = ["Single-pool sample; pre-migration sales, linked funding and launch-time holder concentration unverified."]
         return decision
-    except Exception:
-        return result("WAIT", "Fresh market or trade data unavailable")
+    except Exception as exc:
+        decision=result("WAIT", "Fresh market or trade data unavailable")
+        decision["diagnostics"]={"phase":phase,"error_type":type(exc).__name__,
+                                 "elapsed_s":max(0,clock()-started)}
+        return decision
 
 
 def round_trip_gate(initial_usdc, exit_usdc, extra_cost):
