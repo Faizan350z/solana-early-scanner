@@ -11,6 +11,7 @@ from uuid import uuid4
 import entry_guard
 import auto_paper
 import recovery_paper
+import daily_report
 
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 QUOTE_URL = "https://api.jup.ag/swap/v2/order"
@@ -286,6 +287,8 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
             reverse = quote.quote(data["mint"], USDC, out)
             decision = entry_guard.round_trip_gate(SIZE, reverse, EXTRA_COST)
             if decision["status"] != "PASS":
+                if "diagnostics" in data["entry_decision"]:
+                    decision["diagnostics"]=data["entry_decision"]["diagnostics"]
                 block_entry(store, data, decision, now=clock())
                 return
             data["entry_round_trip_usdc"] = reverse
@@ -397,11 +400,18 @@ def worker_loop(env, cwd, stop):
                     print("Auto paper shadow V1 enabled (no real trades).", flush=True)
                 if recovery_paper.enabled(env):
                     try:
-                        store.recovery=recovery_paper.Recovery(store)
-                        print("Recovery paper V1 enabled (bounded research only; no real trades).",flush=True)
+                        store.recovery=recovery_paper.Recovery(store,fast=recovery_paper.fast_enabled(env))
+                        print("Recovery paper enabled (bounded research only; no real trades).",flush=True)
                     except Exception as exc:
                         store.connection.rollback()
                         print(f"Recovery experiment unavailable: {type(exc).__name__}",flush=True)
+            if env.get("PAPER_DAILY_REPORT_ENABLED","true").lower()=="true" and not getattr(store,"report_initialized",False):
+                try:
+                    daily_report.init(store)
+                    store.report_initialized=True
+                except Exception as exc:
+                    store.connection.rollback()
+                    print(f"Daily report initialization unavailable: {type(exc).__name__}",flush=True)
             ingest_spool(store, cwd)
             ready = store.due(time.time())
             # Preserve priority for existing baseline exits. Shadow uses the same
@@ -423,6 +433,19 @@ def worker_loop(env, cwd, stop):
                 except Exception as exc:
                     store.connection.rollback()
                     print(f"Recovery experiment action unavailable: {type(exc).__name__}",flush=True)
+            # A daily report requires no external quotes; enqueue only once per day.
+            if getattr(store,"report_initialized",False) and not stop.is_set():
+                today=int(time.time())//86400
+                if (getattr(store,"report_checked_day",None)!=today
+                        and time.time()%86400>=daily_report.REPORT_OFFSET
+                        and time.monotonic()>=getattr(store,"report_retry_at",0)):
+                    store.report_retry_at=time.monotonic()+60
+                    try:
+                        daily_report.enqueue(store,time.time())
+                        store.report_checked_day=today
+                    except Exception as exc:
+                        store.connection.rollback()
+                        print(f"Daily report unavailable: {type(exc).__name__}",flush=True)
             row = store.next_message()
             if row and send_notification(env["DEV_TELEGRAM_BOT_TOKEN"], env["DEV_TELEGRAM_CHAT_ID"], row[1]):
                 store.sent(row[0])
