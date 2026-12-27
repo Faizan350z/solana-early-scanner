@@ -9,6 +9,7 @@ import tempfile
 import time
 from threading import Event, Thread
 import paper_tracker
+import live_coin_tracker
 import launch_probe
 import runtime_health
 
@@ -80,6 +81,7 @@ def main():
     pending = set()
     paper_stop = Event()
     paper_thread = None
+    live_thread = None
     discovery_thread = None
     discovery_db = None
     verification_thread = None
@@ -105,6 +107,10 @@ def main():
         paper_thread = Thread(target=paper_tracker.worker_loop,
                               args=(env, cwd, paper_stop), daemon=True, name="paper-tracker")
         paper_thread.start()
+    if env.get("LIVE_TRACKER_ENABLED", "false").strip().lower() == "true":
+        live_thread = Thread(target=live_coin_tracker.worker, args=(env, paper_stop),
+                             daemon=True, name="live-coin-tracker")
+        live_thread.start()
     if runtime_health.enabled(env):
         health_thread = Thread(target=runtime_health.worker,
                                args=(env,health,paper_thread,discovery_thread,paper_stop),
@@ -136,6 +142,8 @@ def main():
             paper_stop.set()
             if paper_thread:
                 paper_thread.join(timeout=5)
+            if live_thread:
+                live_thread.join(timeout=5)
             if discovery_thread:
                 discovery_thread.join(timeout=5)
             if verification_thread:
