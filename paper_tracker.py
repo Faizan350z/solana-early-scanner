@@ -389,6 +389,9 @@ def send_notification(token, chat_id, message):
 def worker_loop(env, cwd, stop):
     quote = QuoteClient(env["JUPITER_API_KEY"])
     store = None
+    next_log_report = 0
+    next_send = 0
+    send_failures = 0
     print("Paper tracker enabled: 5 USDC, 5-minute quote simulation.", flush=True)
     while not stop.is_set():
         try:
@@ -446,9 +449,32 @@ def worker_loop(env, cwd, stop):
                     except Exception as exc:
                         store.connection.rollback()
                         print(f"Daily report unavailable: {type(exc).__name__}",flush=True)
+            if time.monotonic() >= next_log_report:
+                next_log_report = time.monotonic() + 1800
+                try:
+                    # Read-only aggregate of existing records; no new market quotes.
+                    report = daily_report.build(store, int(time.time())-86400, rolling=True)
+                    pending = store.execute("SELECT COUNT(*) FROM paper_v1_outbox").fetchone()[0]
+                    store.connection.commit()
+                    for line in report.splitlines():
+                        print("Paper 24h summary: " + line, flush=True)
+                    print(f"Paper heartbeat: DB connected; notification backlog={pending}", flush=True)
+                except Exception as exc:
+                    store.connection.rollback()
+                    print(f"Paper 24h summary unavailable: {type(exc).__name__}", flush=True)
             row = store.next_message()
-            if row and send_notification(env["DEV_TELEGRAM_BOT_TOKEN"], env["DEV_TELEGRAM_CHAT_ID"], row[1]):
-                store.sent(row[0])
+            if row and time.monotonic() >= next_send:
+                if send_notification(env["DEV_TELEGRAM_BOT_TOKEN"], env["DEV_TELEGRAM_CHAT_ID"], row[1]):
+                    store.sent(row[0])
+                    if send_failures:
+                        print(f"Paper tracker delivery recovered after {send_failures} failed attempts.", flush=True)
+                    send_failures = 0
+                    next_send = 0
+                    print("Paper tracker notification delivered.", flush=True)
+                else:
+                    send_failures += 1
+                    delay = min(120, 5 * 2 ** min(send_failures-1,5))
+                    next_send = time.monotonic() + delay
         except Exception as exc:
             # Never print exception details: URLs or credentials may be present.
             print(f"Paper tracker error: {type(exc).__name__}; retrying.", flush=True)
