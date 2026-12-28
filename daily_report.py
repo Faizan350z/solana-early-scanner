@@ -28,9 +28,13 @@ def base_rows(store, start, end):
         (start, end)).fetchall()]
 
 
-def build(store, start):
+def build(store, start, *, rolling=False):
     end = start + DAY
     date = datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d")
+    if rolling:
+        date = (datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d %H:%M") +
+                " to " + datetime.fromtimestamp(end, timezone.utc).strftime("%Y-%m-%d %H:%M"))
+    title = "PAPER ROLLING 24H REPORT" if rolling else "PAPER DAILY REPORT"
     rows = [r for r in base_rows(store, start, end) if r.get("strategy") == "guard_v1"]
     counts = Counter(r["status"] for r in rows)
     closed = [r for r in rows if r["status"] == "closed"]
@@ -41,10 +45,10 @@ def build(store, start):
     errors = Counter(d.get("phase", "unknown") for d in diagnostics if d.get("error_type"))
     trade_samples = [d["recent_rows"] for d in diagnostics if "recent_rows" in d]
     lines = [
-        f"📊 PAPER DAILY REPORT — {date} UTC",
+        f"📊 {title} — {date} UTC",
         "5 USDC per simulated entry | No real trades",
         f"Strict 5m (alert-day): {len(rows)} unique token records | {counts['entry_blocked']} blocked",
-        f"Quoted exits: {len(closed)} | Positive: {wins} | Known net: {money(sum(r['pnl'] for r in closed))}",
+        f"Quoted exits: {len(closed)} | Positive: {wins} | Non-positive: {len(closed)-wins} | Known net: {money(sum(r['pnl'] for r in closed)) if closed else 'N/A (no quoted exits)'}",
         f"Missing entry/exit quotes: {counts['entry_unavailable']}/{counts['exit_unavailable']} | Pending/open: {counts['entry']+counts['open']}",
     ]
     if reasons:
