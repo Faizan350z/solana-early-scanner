@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 import live_coin_tracker as t
 
@@ -15,6 +16,16 @@ class TestLive(unittest.TestCase):
     def add(self):
         self.assertIn('Tracking added',t.command(self.s,f'/track bsc {M} .01 5 .008 .02',100))
         return self.s.states()[0]
+    def test_retry_pacing_and_safe_diagnostic(self):
+        err=URLError(TimeoutError("secret-token"))
+        self.assertEqual(t.telegram_failure(err),"network timeout")
+        self.assertEqual([t.retry_delay(i,err) for i in range(1,6)],[20,40,80,120,120])
+        limited=HTTPError("https://example.com/secret-token",429,"private",{"Retry-After":"180"},None)
+        self.assertEqual(t.retry_delay(1,limited),180)
+        self.assertEqual(t.telegram_failure(limited),"HTTP 429 (rate-limited)")
+        conflict=HTTPError("https://example.com/secret-token",409,"private",{},None)
+        self.assertEqual(t.retry_delay(1,conflict),120)
+        self.assertNotIn("secret-token",t.telegram_failure(conflict))
     def test_config(self):
         self.assertIsNone(t.config({}))
         env={'LIVE_TRACKER_ENABLED':'true','LIVE_TELEGRAM_BOT_TOKEN':'a','TELEGRAM_BOT_TOKEN':'a','TELEGRAM_CHAT_ID':'4','PAPER_DATABASE_URL':'db'}

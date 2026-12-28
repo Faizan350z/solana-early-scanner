@@ -5,6 +5,8 @@ import re
 import time
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+import socket
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -65,8 +67,42 @@ def request_json(url,params=None,headers=None,post=False,timeout=4):
         return json.loads(response.read(2_000_000))
 
 
+def telegram_failure(exc):
+    """Bounded, credential-free diagnostics; never format the raw exception/URL."""
+    if isinstance(exc, HTTPError):
+        status = exc.code
+        category = {401:"unauthorized", 403:"forbidden", 409:"conflict/webhook-or-other-poller",
+                    429:"rate-limited"}.get(status,"http")
+        return f"HTTP {status} ({category})"
+    if isinstance(exc, URLError):
+        reason = exc.reason
+        if isinstance(reason, TimeoutError):
+            return "network timeout"
+        if isinstance(reason, socket.gaierror):
+            return "DNS failure"
+        if isinstance(reason, OSError) and type(reason.errno) is int:
+            return f"network OS error {reason.errno}"
+        return "network unavailable"
+    if isinstance(exc, TimeoutError):
+        return "network timeout"
+    return type(exc).__name__
+
+
+def retry_delay(failures, exc):
+    delay = min(120, 20 * 2 ** min(max(failures-1,0),3))
+    if isinstance(exc, HTTPError) and exc.code == 429 and exc.headers:
+        try:
+            delay = max(delay, int(exc.headers.get("Retry-After", 0)))
+        except (TypeError, ValueError):
+            pass
+    # Unauthorized/conflicting configurations need attention, not rapid retries.
+    if isinstance(exc, HTTPError) and exc.code in (401,403,409):
+        delay = max(delay,120)
+    return delay
+
+
 def telegram(token,method,params):
-    response=request_json("https://api.telegram.org/bot"+token+"/"+method,params,post=True,timeout=5)
+    response=request_json("https://api.telegram.org/bot"+token+"/"+method,params,post=True,timeout=8)
     if not isinstance(response,dict) or response.get("ok") is not True:
         raise RuntimeError("Telegram request rejected")
     return response.get("result")
@@ -357,6 +393,11 @@ def worker(env,stop):
     token,chat,db=cfg
     store=None
     next_poll=0
+    next_delivery=0
+    poll_failures=delivery_failures=0
+    poll_ok=poll_errors=sent=send_errors=0
+    last_poll_ok=None
+    next_health=time.monotonic()+60
     print("Live coin tracker enabled (read-only; independent bot).",flush=True)
     while not stop.is_set():
         try:
@@ -415,24 +456,50 @@ def worker(env,stop):
                 store.conn.commit()
                 break
             if time.monotonic()>=next_poll and not stop.is_set():
-                next_poll=time.monotonic()+5
                 try:
                     updates=telegram(token,"getUpdates",{"offset":store.offset(),"limit":20,"timeout":0,"allowed_updates":["message"]})
+                    if not isinstance(updates,list):
+                        raise ValueError("Unexpected polling response")
                 except Exception as exc:
                     updates=[]
-                    next_poll=time.monotonic()+20
-                    print("Live bot polling unavailable: "+type(exc).__name__,flush=True)
-                if isinstance(updates,list):
-                    process_updates(store,updates,chat,time.time())
+                    poll_errors+=1
+                    poll_failures+=1
+                    delay=retry_delay(poll_failures,exc)
+                    next_poll=time.monotonic()+delay
+                    print(f"Live bot polling unavailable: {telegram_failure(exc)}; consecutive={poll_failures}; retry_in={delay}s",flush=True)
+                else:
+                    if poll_failures:
+                        print(f"Live bot polling recovered after {poll_failures} failed attempts.",flush=True)
+                    poll_failures=0
+                    poll_ok+=1
+                    last_poll_ok=time.time()
+                    next_poll=time.monotonic()+5
+                process_updates(store,updates,chat,time.time())
             row=store.sql("SELECT id,message FROM live_outbox_v1 ORDER BY created,id LIMIT 1").fetchone()
-            if row and not stop.is_set():
+            if row and not stop.is_set() and time.monotonic()>=next_delivery:
                 try:
                     telegram(token,"sendMessage",{"chat_id":chat,"text":row[1],"disable_web_page_preview":True})
                 except Exception as exc:
-                    print("Live bot delivery pending: "+type(exc).__name__,flush=True)
+                    send_errors+=1
+                    delivery_failures+=1
+                    delay=retry_delay(delivery_failures,exc)
+                    next_delivery=time.monotonic()+delay
+                    print(f"Live bot delivery pending: {telegram_failure(exc)}; retry_in={delay}s",flush=True)
                 else:
+                    delivery_failures=0
+                    next_delivery=0
+                    sent+=1
                     store.sql("DELETE FROM live_outbox_v1 WHERE id=?",(row[0],))
             store.conn.commit()
+            if time.monotonic()>=next_health:
+                watches=store.states()
+                pending=store.sql("SELECT COUNT(*) FROM live_outbox_v1").fetchone()[0]
+                age="never" if last_poll_ok is None else f"{max(0,time.time()-last_poll_ok):.0f}s"
+                fresh=sum(1 for s in watches if time.time()-(s.get("market") or {}).get("at",0)<=45)
+                print(f"Live tracker heartbeat: polls_ok={poll_ok} polls_failed={poll_errors} last_poll_ok={age} "
+                      f"watches={len(watches)} fresh_receipts={fresh} sends_ok={sent} sends_failed={send_errors} pending={pending}",flush=True)
+                store.conn.commit()
+                next_health=time.monotonic()+1800
         except Exception as exc:
             print("Live tracker unavailable: "+type(exc).__name__,flush=True)
             if store:
