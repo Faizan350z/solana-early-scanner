@@ -21,6 +21,22 @@ class V2Tests(unittest.TestCase):
         self.store=p.Store(sqlite3.connect(":memory:"))
         self.addCleanup(self.store.close)
 
+    def test_rolling_report_separates_unknown_and_known_net(self):
+        self.assertIn("N/A (no quoted exits)",d.build(self.store,0,rolling=True))
+        self.store.ingest(event())
+        data=self.store.due(NOW)[0]
+        data.update(status="closed",pnl=-100_000,due=0)
+        self.store.save(data)
+        self.store.ingest(dict(event(),mint="F"*32))
+        data=self.store.due(NOW)[0]
+        data.update(status="exit_unavailable",due=0)
+        self.store.save(data)
+        msg=d.build(self.store,0,rolling=True)
+        self.assertIn("PAPER ROLLING 24H REPORT",msg)
+        self.assertIn("Quoted exits: 1 | Positive: 0 | Non-positive: 1 | Known net: -0.100 USDC",msg)
+        self.assertIn("Missing entry/exit quotes: 0/1",msg)
+        self.assertIsNone(self.store.next_message())
+
     def test_report_once_persisted_after_utc_offset(self):
         d.init(self.store)
         self.store.ingest(event())
