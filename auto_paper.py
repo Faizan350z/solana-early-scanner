@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from dataclasses import replace
 import auto_strategy as strat
+import shadow_exit_profiles as research
 
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 
@@ -95,6 +96,8 @@ class Shadow:
                                         replace(self.policy, take_profit_bps=bps))
                 variant["buy_quote_fees"] = state["buy_quote_fees"].copy()
                 state["comparisons"][str(bps)] = variant
+            if self.policy == strat.POLICY:
+                research.start(state, baseline["entry_round_trip_usdc"])
         cursor = self.store.execute("""INSERT INTO auto_shadow_v1
                       (mint,status,due,entry_at,finished_at,pnl,payload)
                       VALUES(?,?,?,?,?,?,?) ON CONFLICT(mint) DO NOTHING""",
@@ -174,7 +177,8 @@ class Shadow:
         amount, fees = None, {}
         # One quote per due group, not one quote per target. Extra confirmation
         # ticks do not alter other variants' regular observation schedule.
-        if any(not expired(v, now, self.policy) for v in due):
+        attempted = any(not expired(v, now, self.policy) for v in due)
+        if attempted:
             try:
                 amount = quote.quote(state["mint"], USDC, state["token_amount"])
                 info = getattr(quote, "last_quote_fees", None)
@@ -193,6 +197,12 @@ class Shadow:
                 action = strat.advance(v, amount, measured, self.policy)
             if v is state:
                 self.notify_primary(state, action, amount, measured)
+        # Research observes the same request; it cannot create another one,
+        # hold the group open, reserve exposure or alter the original targets.
+        if attempted:
+            research.observe(state, amount, measured)
+        if all(v["status"] not in ACTIVE for v in variants(state)):
+            research.finish_stream(state, measured)
         self.persist(state)
         if state.get("comparisons") and all(v["status"] not in ACTIVE for v in variants(state)):
             self.comparison_summary(state)

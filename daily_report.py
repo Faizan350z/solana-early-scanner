@@ -4,6 +4,8 @@ from collections import Counter
 from datetime import datetime, timezone
 
 import auto_strategy as strat
+import shadow_entry_profiles as entry_research
+import shadow_exit_profiles as exit_research
 
 DAY = 86400
 REPORT_OFFSET = 4 * 3600  # 08:00 UAE, previous UTC day closed
@@ -57,6 +59,18 @@ def build(store, start, *, rolling=False):
         lines.append(f"Trade diagnostics: {len(trade_samples)} sampled checks | {sum(n<3 for n in trade_samples)} with fewer than 3 recent rows")
     if errors:
         lines.append("Fetch/analysis errors: " + "; ".join(f"{k}: {v}" for k,v in errors.most_common()))
+    admitted, screens = entry_research.summarize(rows)
+    if admitted:
+        lines.append(f"Entry research (same Guard V1 entry; {admitted} admitted; no new trades):")
+        for kind in ("cost", "first_pass"):
+            for name, profile in entry_research.PROFILES.items():
+                r = screens[(kind, name)]
+                label = f"Cost cap {profile.max_loss_bps/100:g}%" if kind == "cost" else name
+                lines.append(f"{label}: keep/block/? {r['kept']}/{r['blocked']}/{r['unknown']}; "
+                             f"5m known {r['known']}, missing/pending {r['missing_outcome']}; "
+                             + (f"kept net {money(r['kept_net'])}; avoided loss {money(r['avoided_loss'])}; "
+                                f"missed profit {money(r['missed_profit'])}" if r["known"] else "P/L N/A"))
+        lines.append("Combined screens are first-pass only; freshness is receipt age; no second confirmation.")
     if store.shadow is not None:
         groups = store.execute("SELECT status,payload FROM auto_shadow_v1 WHERE entry_at>=? AND entry_at<?",
                                (start,end)).fetchall()
@@ -82,6 +96,15 @@ def build(store, start, *, rolling=False):
         lines.append(f"Auto exits (entry-day): {matched} matched | {incomplete} incomplete | {pending} pending | {skipped} skipped | {legacy} legacy")
         if matched:
             lines.append(" | ".join(f"+{t/100:g}%: {money(v)}" for t,v in totals.items()))
+        compared, research_matched, research_legacy, coverage = exit_research.summarize(
+            [json.loads(raw) for status, raw in groups if status != "skipped"])
+        if compared:
+            lines.append(f"Passive exit research V1: {compared} groups | {research_matched} all-four matched | "
+                         f"{research_legacy} legacy; no additional quote requests.")
+            for name, stat in coverage.items():
+                lines.append(f"{name}: quoted/?/pending {stat['quoted']}/{stat['unknown']}/{stat['pending']}"
+                             + (f"; net {money(stat['matched_net'])}, wins {stat['matched_wins']}/{research_matched}, worst {money(stat['matched_worst'])}" if research_matched else ""))
+            lines.append("Shared quote cadence, not guaranteed 5s; stream-ended outcomes unknown.")
     if store.recovery is not None:
         groups = [json.loads(r[0]) for r in store.execute(
             "SELECT payload FROM recovery_paper_v1 WHERE admitted_at>=? AND admitted_at<?",
