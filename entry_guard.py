@@ -153,6 +153,7 @@ def check_entry(data, *, clock=time.time, market_fetch=fetch_market,
             return first
         phase="market"
         market = market_fetch(data["mint"], data["pool"])
+        market_received_at = clock()
         observed = market_gate(context, market)
         if observed["status"] != "PASS":
             return observed
@@ -174,6 +175,8 @@ def check_entry(data, *, clock=time.time, market_fetch=fetch_market,
                 and not known_trade_danger(sample,recent,market["liquidity"])):
             decision["recovery_eligible"]=True
         if decision["status"] == "PASS":
+            decision["diagnostics"].update(market_liquidity=market["liquidity"],
+                                           market_received_at=market_received_at)
             decision["limitations"] = ["Single-pool sample; pre-migration sales, linked funding and launch-time holder concentration unverified."]
         return decision
     except Exception as exc:
