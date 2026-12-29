@@ -323,14 +323,21 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
         return
 
     if stage == 0:
-        # Record a conservative first-pass comparison without extra API calls.
-        # A single baseline check is not two independent confirmations.
+        # Record a stricter first-pass screen without a new request. Both
+        # discovery and rechecked pool liquidity must be known; timestamps are
+        # local receipt times, not proof of upstream feed freshness.
         context = data.get("entry_context") or {}
+        diagnostics = data.get("entry_decision", {}).get("diagnostics", {})
         stamp = entry_guard.number(context.get("observed_at"))
+        refreshed = entry_guard.number(diagnostics.get("market_received_at"))
+        discovery_liq = entry_guard.number((context.get("metrics") or {}).get("liquidity"))
+        market_liq = entry_guard.number(diagnostics.get("market_liquidity"))
+        data["shadow_entry_version"] = 2
         data["shadow_entry_comparison"] = shadow_entry_profiles.compare_entries(
             baseline_pass=True,
-            liquidity=(context.get("metrics") or {}).get("liquidity"),
-            snapshot_age=measured-stamp if stamp is not None else None,
+            liquidity=min(discovery_liq, market_liq) if None not in (discovery_liq, market_liq) else None,
+            snapshot_age=max(measured-stamp, measured-refreshed)
+            if None not in (stamp, refreshed) and max(stamp, refreshed) <= measured else None,
             initial_usdc=SIZE, exit_usdc=reverse, extra_cost=EXTRA_COST,
             confirmations=1)
         data.update(status="open", stage=1, token_amount=out, entry_at=measured, due=measured+60)
