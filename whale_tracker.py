@@ -36,8 +36,7 @@ def fetch_trades(pool):
     req = Request(f"{scanner.GT}/networks/solana/pools/{pool}/trades",
                   headers={"Accept": "application/json;version=20230203",
                            "User-Agent": "SolanaEarlyScanner/1.0"})
-    with urlopen(req, timeout=6) as response:
-        payload = json.load(response)
+    payload = scanner.public_data_json(req,timeout=6,opener=urlopen)
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise ValueError("Trade data unavailable")
     return payload["data"]
@@ -237,6 +236,9 @@ def main():
                     except Exception as exc:
                         print(f"Momentum sample unavailable: {type(exc).__name__}",flush=True)
                 print(f"Trade API returned {len(rows)} rows; usable recent rows: {result['rows_checked']}.")
+            except scanner.ProviderCooldown as exc:
+                rate_limited = True
+                print(f"Trade API cooling down; unavailable: {exc}")
             except HTTPError as exc:
                 rate_limited = exc.code == 429
                 print(f"Trade API HTTP {exc.code}; unavailable.")
