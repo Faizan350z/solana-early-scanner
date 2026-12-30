@@ -3,9 +3,9 @@ import math
 import time
 from datetime import datetime, timezone
 from urllib.request import Request, urlopen
-import json
 
 import whale_tracker
+import scanner
 
 MAX_SNAPSHOT_AGE = 45
 MIN_LIQUIDITY = 5000
@@ -13,6 +13,7 @@ MAX_ROUND_TRIP_LOSS = 0.08
 MAX_PRICE_DROP = 0.15
 MAX_PRICE_RISE = 0.30
 MAX_LIQUIDITY_DROP = 0.10
+DATA_RETRY_REASON = "Fresh market or trade data unavailable"
 RECOVERY_REASONS = {"Insufficient recent attributable trade data", "Recent sell volume exceeds buy volume"}
 
 
@@ -75,8 +76,7 @@ def fetch_market(mint, pool):
         raise ValueError("Invalid mint or pool")
     req = Request("https://api.dexscreener.com/token-pairs/v1/solana/" + mint,
                   headers={"Accept":"application/json", "User-Agent":"SolanaPaperGuard/1.0"})
-    with urlopen(req, timeout=4) as response:
-        rows = json.load(response)
+    rows = scanner.public_data_json(req,timeout=4,opener=urlopen)
     if not isinstance(rows, list):
         raise ValueError("Market unavailable")
     for row in rows:
@@ -154,6 +154,7 @@ def check_entry(data, *, clock=time.time, market_fetch=fetch_market,
         phase="market"
         market = market_fetch(data["mint"], data["pool"])
         market_received_at = clock()
+        phase="market_analysis"
         observed = market_gate(context, market)
         if observed["status"] != "PASS":
             return observed
@@ -161,8 +162,8 @@ def check_entry(data, *, clock=time.time, market_fetch=fetch_market,
         trade_started=clock()
         rows = trade_fetch(data["pool"])
         now = datetime.fromtimestamp(clock(), timezone.utc)
-        sample,recent=trade_observations(rows,data,market["liquidity"],now)
         phase="trade_analysis"
+        sample,recent=trade_observations(rows,data,market["liquidity"],now)
         decision=trades_gate(sample,recent,market["liquidity"])
         decision["diagnostics"]={"phase":phase,"elapsed_s":max(0,clock()-started),
             "trade_fetch_s":max(0,now.timestamp()-trade_started),
@@ -180,9 +181,18 @@ def check_entry(data, *, clock=time.time, market_fetch=fetch_market,
             decision["limitations"] = ["Single-pool sample; pre-migration sales, linked funding and launch-time holder concentration unverified."]
         return decision
     except Exception as exc:
-        decision=result("WAIT", "Fresh market or trade data unavailable")
+        decision=result("WAIT", DATA_RETRY_REASON)
         decision["diagnostics"]={"phase":phase,"error_type":type(exc).__name__,
                                  "elapsed_s":max(0,clock()-started)}
+        if phase in ("market","trades") and scanner.transient_data_failure(exc):
+            decision["diagnostics"]["temporary_provider_failure"]=True
+            if isinstance(exc,scanner.ProviderCooldown):
+                decision["diagnostics"]["provider_cooldown"]=True
+            # The existing security snapshot must have passed; require known
+            # holder addresses and never turn a temporary failure into a PASS.
+            owners=context.get("top_owners")
+            if isinstance(owners,list) and any(whale_tracker.address(owner) for owner in owners):
+                decision.update(recovery_eligible=True,recovery_cohort="data_retry")
         return decision
 
 
