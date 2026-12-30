@@ -1,5 +1,11 @@
 import sqlite3
 import unittest
+from urllib.error import HTTPError, URLError
+from urllib.request import Request
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import scanner
 from unittest.mock import Mock
 from datetime import datetime, timezone
 
@@ -72,6 +78,56 @@ class EntryGateTests(unittest.TestCase):
         self.assertEqual(self.check(rows=rows+[trade(8, OWNER,"sell",1100)])["status"],"AVOID")
         self.assertEqual(self.check(rows=[])["status"], "WAIT")
         self.assertEqual(self.check(rows=[trade(i,seconds=40) for i in range(6)])["status"], "WAIT")
+
+    def test_temporary_fetch_failure_stays_wait_and_is_labeled(self):
+        for phase in ("market","trades"):
+            for exc in (TimeoutError(), HTTPError("https://example.invalid",429,"limit",None,None),
+                        HTTPError("https://example.invalid",503,"busy",None,None),
+                        URLError(ConnectionResetError()), scanner.ProviderCooldown("market",60)):
+                market=Mock(return_value={"price":.0000288,"liquidity":20000})
+                trades=Mock(return_value=[])
+                (market if phase=="market" else trades).side_effect=exc
+                d=g.check_entry(event(),clock=lambda:NOW,market_fetch=market,trade_fetch=trades)
+                self.assertEqual(d["status"],"WAIT")
+                self.assertEqual(d["recovery_cohort"],"data_retry")
+                self.assertTrue(d["diagnostics"]["temporary_provider_failure"])
+                self.assertEqual(d["diagnostics"]["phase"],phase)
+
+    def test_no_recovery_on_malformed_data_permanent_http_or_security(self):
+        for exc in (ValueError("bad payload"),TypeError(),
+                    HTTPError("https://example.invalid",401,"auth",None,None),
+                    HTTPError("https://example.invalid",404,"not found",None,None)):
+            d=g.check_entry(event(),clock=lambda:NOW,market_fetch=Mock(side_effect=exc))
+            self.assertNotIn("recovery_eligible",d)
+        market=Mock(side_effect=TimeoutError())
+        for c in (context(security={}),context(observed_at=NOW-100)):
+            d=g.check_entry(event(c),clock=lambda:NOW,market_fetch=market)
+            self.assertNotIn("recovery_eligible",d)
+        market.assert_not_called()
+        d=g.check_entry(event(context(top_owners=[])),clock=lambda:NOW,market_fetch=market)
+        self.assertNotIn("recovery_eligible",d)
+
+    def test_provider_rate_limit_shared_and_independent(self):
+        gt=Request(scanner.GT+"/networks/solana/new_pools")
+        dex=Request(scanner.DEX+"/token-pairs/v1/solana/test")
+        limited=Mock(side_effect=HTTPError(gt.full_url,429,"limited",{"Retry-After":"75"},None))
+        with TemporaryDirectory() as tmp, patch.object(scanner,"COOLDOWN_DB",Path(tmp)/"cooldown.sqlite"), patch.object(scanner.time,"time",return_value=NOW):
+            with self.assertRaises(HTTPError):
+                scanner.public_data_json(gt,timeout=4,opener=limited)
+            self.assertEqual(scanner.public_cooldown("api.geckoterminal.com"),75)
+            # A different caller, same on-disk cooldown, no upstream request.
+            with self.assertRaises(scanner.ProviderCooldown):
+                scanner.public_data_json(gt,timeout=4,opener=limited)
+            limited.assert_called_once()
+            self.assertEqual(scanner.public_cooldown("api.dexscreener.com"),0)
+            other=Mock(side_effect=TimeoutError())
+            with self.assertRaises(TimeoutError):
+                scanner.public_data_json(dex,timeout=4,opener=other)
+            other.assert_called_once()
+            scanner.public_cooldown("api.geckoterminal.com",until=NOW+30)
+            self.assertEqual(scanner.public_cooldown("api.geckoterminal.com"),75)
+            self.assertEqual(scanner.public_cooldown("api.geckoterminal.com",now=NOW+76),0)
+            self.assertEqual(scanner.retry_after_seconds({},NOW),30)
 
     def test_roundtrip_and_explicit_rejection(self):
         self.assertEqual(g.round_trip_gate(p.SIZE, 4_500_000, p.EXTRA_COST)["status"], "AVOID")
