@@ -11,6 +11,7 @@ from profit_potential import security_snapshot
 
 USDC="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 MAX_GROUPS_DAY=3
+MAX_DATA_GROUPS_DAY=1
 MAX_CHECKS=4
 MAX_QUOTES=20
 RECHECK=30
@@ -41,11 +42,24 @@ def money(pnl):
     return f"{pnl/1e6:+.3f} USDC ({pnl/strat.SIZE*100:+.2f}%)"
 
 
+def cohort_for(s):
+    return s.get("recovery_cohort","trade_recovery")
+
+
 def eligibility(data,decision,now):
+    reason=(decision.get("reasons") or [""])[0]
+    cohort=cohort_for(decision)
+    transient=(cohort=="data_retry" and reason==guard.DATA_RETRY_REASON
+               and decision.get("status")=="WAIT"
+               and decision.get("diagnostics",{}).get("temporary_provider_failure") is True
+               and decision.get("diagnostics",{}).get("phase") in ("market","trades"))
+    ordinary=(cohort=="trade_recovery" and reason in guard.RECOVERY_REASONS)
     return (decision.get("recovery_eligible") is True
-            and decision.get("reasons",[]) and decision["reasons"][0] in guard.RECOVERY_REASONS
+            and (transient or ordinary)
             and guard.snapshot_gate(data.get("entry_context"),now)["status"]=="PASS"
-            and whale_tracker.address(data.get("pool")) is not None)
+            and whale_tracker.address(data.get("pool")) is not None
+            and (not transient or isinstance(data["entry_context"].get("top_owners"),list)
+                 and any(whale_tracker.address(owner) for owner in data["entry_context"]["top_owners"])))
 
 
 def fresh_security(mint):
@@ -104,6 +118,9 @@ def recovery_check(data, prior, *, clock=time.time, market_fetch=guard.fetch_mar
             return {"decision":"WAIT","reason":"Fresh trade checks did not pass","fatal":False}
         return {"decision":"PASS","reason":"Two favorable samples and fresh security passed",
                 "observation":observation,"fatal":False}
+    except scanner.ProviderCooldown as exc:
+        return {"decision":"WAIT","reason":"Public data provider cooling down",
+                "fatal":False,"retry_after":min(WINDOW,max(RECHECK,exc.seconds))}
     except Exception:
         return {"decision":"WAIT","reason":"Fresh recovery data unavailable","fatal":False}
 
@@ -129,18 +146,26 @@ class Recovery:
         active=self.store.execute("SELECT COUNT(*) FROM recovery_paper_v1 WHERE status='tracking'").fetchone()[0]
         daily=self.store.execute("SELECT COUNT(*) FROM recovery_paper_v1 WHERE admitted_at>=? AND status!='skipped'",
                                  (day_start(now),)).fetchone()[0]
+        cohort=cohort_for(decision)
+        # One additional reason eligible for research, NOT additional capacity:
+        # data retries share the original three-group daily and one-active limits.
+        data_daily=0
+        if cohort=="data_retry":
+            groups=self.store.execute("SELECT payload FROM recovery_paper_v1 WHERE admitted_at>=? AND status!='skipped'",
+                                      (day_start(now),)).fetchall()
+            data_daily=sum(cohort_for(json.loads(row[0]))=="data_retry" for row in groups)
         s={"mint":data["mint"],"name":data["name"],"pool":data["pool"],"entry_context":data["entry_context"],
            "blocked_reason":decision["reasons"][0],"admitted_at":now,"due":now,"status":"tracking",
-           "monitor_version":2 if self.fast else 1,
+           "monitor_version":2 if self.fast else 1, "recovery_cohort":cohort,
            "reference":"pending","reference_samples":{},"reference_stage":0,
            "recheck_at":now+RECHECK,"checks":0,"prior":None,"recovery_state":None,
            "recheck_done":False,"quote_count":0,"last_reason":"not yet reviewed"}
-        if active or daily>=MAX_GROUPS_DAY:
+        if active or daily>=MAX_GROUPS_DAY or (cohort=="data_retry" and data_daily>=MAX_DATA_GROUPS_DAY):
             s.update(status="skipped",due=0,last_reason="Research capacity/day limit")
         inserted=self.store.execute("""INSERT INTO recovery_paper_v1 VALUES(?,?,?,?,?)
             ON CONFLICT(mint) DO NOTHING""",(s["mint"],s["status"],now,s["due"],json.dumps(s))).rowcount
         if inserted and s["status"]=="tracking":
-            self.notify(s,"WATCHING",s["blocked_reason"]+" | Recheck ~30s for up to 2 min. Reference quotes only.")
+            self.notify(s,"WATCHING",("Data retry cohort | " if cohort=="data_retry" else "")+s["blocked_reason"]+" | Recheck ~30s for up to 2 min. Reference quotes only.")
 
     def save(self,s):
         self.store.execute("UPDATE recovery_paper_v1 SET status=?,due=?,payload=? WHERE mint=?",
@@ -192,7 +217,8 @@ class Recovery:
         prior=[json.loads(row[0]) for row in self.store.execute(
             "SELECT payload FROM recovery_paper_v1 WHERE status='finished' AND admitted_at>=? AND admitted_at<? AND mint!=?",
             (start,start+86400,s["mint"])).fetchall()]
-        prior=[g for g in prior if g.get("monitor_version",1)==s.get("monitor_version",1)]
+        prior=[g for g in prior if g.get("monitor_version",1)==s.get("monitor_version",1)
+               and cohort_for(g)==cohort_for(s)]
         complete=unknown=entries=0
         total=0
         ref_count=ref_total=0
@@ -218,7 +244,7 @@ class Recovery:
             outcome+=f" | Quote change after trigger: {money(r['pnl']-r['trigger_pnl'])}"
         if r and "max_observation_gap" in r:
             outcome+=f" | Max observed gap {r['max_observation_gap']:.1f}s"
-        self.notify(s,"RESULT","Recovery: "+outcome+f" | V{s.get('monitor_version',1)}"+"\nStrict: no entry ($0 P/L)\nRejected reference: "+" | ".join(values)+
+        self.notify(s,"RESULT","Recovery: "+outcome+f" | {'Data retry ' if cohort_for(s)=='data_retry' else ''}V{s.get('monitor_version',1)}"+"\nStrict: no entry ($0 P/L)\nRejected reference: "+" | ".join(values)+
                     "\nReference is hypothetical, not permission to buy. "
                     "Separate horizons; 1% haircut/leg + 0.05 USDC estimated extra costs. Quotes, not fills."+totals)
 
@@ -313,14 +339,14 @@ class Recovery:
                         if measured>deadline or guard.round_trip_gate(strat.SIZE,reverse,strat.EXTRA_COST)["status"]!="PASS":
                             raise quote_error("Late or excessive round-trip cost")
                         s["recovery_state"]=strat.initial(s["mint"],s["name"],amount,measured,reverse,policy)
-                        s["recovery_state"]["strategy"]="recovery_v"+str(s.get("monitor_version",1))
+                        s["recovery_state"]["strategy"]=("data_" if cohort_for(s)=="data_retry" else "")+"recovery_v"+str(s.get("monitor_version",1))
                         s["recheck_done"]=True
                         self.notify(s,"SIMULATED ENTRY",f"Recovered after {measured-s['admitted_at']:.0f}s | +15% target | 3 min max plan | ~{policy.sample_seconds}s exit checks | -10% stop trigger")
                     except quote_error:
                         s["last_reason"]="Recovery quote missing, late, or excessive modeled cost"
                         s["recheck_done"]=True
                 if not s["recheck_done"]:
-                    s["recheck_at"]=min(clock()+RECHECK,deadline)
+                    s["recheck_at"]=min(clock()+max(RECHECK,out.get("retry_after",RECHECK)),deadline)
                     if clock()>=deadline or s["checks"]>=MAX_CHECKS:
                         s["recheck_done"]=True
             self.schedule(s)

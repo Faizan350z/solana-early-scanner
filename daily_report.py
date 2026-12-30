@@ -59,6 +59,10 @@ def build(store, start, *, rolling=False):
         lines.append(f"Trade diagnostics: {len(trade_samples)} sampled checks | {sum(n<3 for n in trade_samples)} with fewer than 3 recent rows")
     if errors:
         lines.append("Fetch/analysis errors: " + "; ".join(f"{k}: {v}" for k,v in errors.most_common()))
+    temporary=sum(d.get("temporary_provider_failure") is True for d in diagnostics)
+    cooling=sum(d.get("provider_cooldown") is True for d in diagnostics)
+    if temporary:
+        lines.append(f"Temporary provider failures: {temporary} ({cooling} cooldown skips)")
     admitted, screens = entry_research.summarize(rows)
     if admitted:
         lines.append(f"Entry research (same Guard V1 entry; {admitted} admitted; no new trades):")
@@ -109,8 +113,9 @@ def build(store, start, *, rolling=False):
         groups = [json.loads(r[0]) for r in store.execute(
             "SELECT payload FROM recovery_paper_v1 WHERE admitted_at>=? AND admitted_at<?",
             (start,end)).fetchall()]
-        for version in (1,2):
-            cohort = [g for g in groups if g.get("monitor_version",1)==version]
+        for version,kind in ((1,"trade_recovery"),(2,"trade_recovery"),(1,"data_retry"),(2,"data_retry")):
+            cohort = [g for g in groups if g.get("monitor_version",1)==version
+                      and g.get("recovery_cohort","trade_recovery")==kind]
             if not cohort:
                 continue
             finished = [g for g in cohort if g["status"]=="finished"]
@@ -118,7 +123,7 @@ def build(store, start, *, rolling=False):
             quoted = [r for r in entries if r["status"]=="closed"]
             ref = [g.get("reference_samples",{}).get("300",{}).get("pnl") for g in finished]
             ref = [p for p in ref if p is not None]
-            lines.append(f"Recovery V{version} (admission-day): {len(finished)} finished | {len(entries)} entries | {len(quoted)} quoted | {len(entries)-len(quoted)} unknown | {sum(g['status']=='tracking' for g in cohort)} pending | {sum(g['status']=='skipped' for g in cohort)} skipped")
+            lines.append(f"{'Data retry recovery' if kind=='data_retry' else 'Recovery'} V{version} (admission-day): {len(finished)} finished | {len(entries)} entries | {len(quoted)} quoted | {len(entries)-len(quoted)} unknown | {sum(g['status']=='tracking' for g in cohort)} pending | {sum(g['status']=='skipped' for g in cohort)} skipped")
             lines.append(f"Known net: {money(sum(r['pnl'] for r in quoted))} | Strict $0 | Rejected 5m reference {len(ref)}/{len(finished)}: {money(sum(ref))}")
     lines.append("Known quote totals only; missing outcomes are not zero. Alternatives are not additive. Not actual fills or a profitability guarantee.")
     return "\n".join(lines)
