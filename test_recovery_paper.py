@@ -6,6 +6,8 @@ import recovery_paper as r
 import paper_tracker as p
 import entry_guard as g
 import momentum
+import scanner
+import daily_report
 from test_entry_guard import event,context,trade,MINT,POOL,CREATOR,OWNER,NOW
 from test_developer_integration import safe_report
 
@@ -126,6 +128,78 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(p.QuoteUnavailable):
             self.rec.take_quote(s,quote,r.USDC,MINT,p.SIZE,p.QuoteUnavailable)
         quote.quote.assert_not_called()
+
+    def data_failure(self,e=None):
+        return g.check_entry(e or event(),clock=lambda:NOW,market_fetch=Mock(side_effect=TimeoutError()))
+
+    def test_data_retry_cohort_is_separate_and_shares_caps(self):
+        self.admit(decision=self.data_failure())
+        state=self.state()
+        self.assertEqual(state["recovery_cohort"],"data_retry")
+        self.assertEqual(state["status"],"tracking")
+        self.store.execute("UPDATE recovery_paper_v1 SET status='finished' WHERE mint=?",(MINT,))
+        self.store.connection.commit()
+        second=dict(event(),mint="F"*32)
+        self.admit(second,self.data_failure(second))
+        self.assertEqual(self.state("F"*32)["status"],"skipped")
+        ordinary=dict(event(),mint="G"*32)
+        self.admit(ordinary)
+        self.assertEqual(self.state("G"*32)["status"],"tracking")
+        self.store.execute("UPDATE recovery_paper_v1 SET status='finished' WHERE status='tracking'")
+        self.store.connection.commit()
+        self.admit(dict(event(),mint="H"*32))
+        self.store.execute("UPDATE recovery_paper_v1 SET status='finished' WHERE status='tracking'")
+        self.store.connection.commit()
+        self.admit(dict(event(),mint="J"*32))
+        self.assertEqual(self.state("J"*32)["status"],"skipped")
+        msg=daily_report.build(self.store,0)
+        self.assertIn("Data retry recovery V1",msg)
+        self.assertIn("Recovery V1 (admission-day)",msg)
+
+    def test_data_retry_does_not_accept_unverified_or_security_rejection(self):
+        d=self.data_failure()
+        for bad in (dict(d,diagnostics={}),dict(d,status="AVOID"),
+                    dict(d,recovery_cohort="trade_recovery")):
+            self.assertFalse(r.eligibility(event(),bad,NOW))
+        self.assertFalse(r.eligibility(event(context(security={})),d,NOW))
+        self.assertFalse(r.eligibility(event(context(top_owners=[])),d,NOW))
+
+    def test_data_retry_requires_two_fresh_observations_and_security(self):
+        self.admit(decision=self.data_failure())
+        quote=Mock()
+        quote.quote.side_effect=[1000,5_100_000,2000,4_900_000]
+        fresh=dict(safe_report(CREATOR),top_holders=[{"owner":OWNER}])
+        def check(data,prior,*,clock):
+            t=clock()
+            # Fresh samples at each new observation, not cached old trades.
+            rows=[trade(i,volume=30,seconds=NOW-t+5) for i in range(6)]
+            return r.recovery_check(data,prior,clock=clock,
+                market_fetch=lambda *_:{"price":.000029 if t==NOW+30 else .0000296,
+                                         "liquidity":20000,"volume":1000},
+                trade_fetch=lambda *_:rows,security_fetch=lambda *_:fresh)
+        self.step(quote,NOW,check)
+        self.step(quote,NOW+30,check)
+        self.assertIsNone(self.state()["recovery_state"])
+        self.step(quote,NOW+60,check) # reference quote takes priority
+        self.step(quote,NOW+60,check)
+        state=self.state()
+        self.assertEqual(state["recovery_state"]["strategy"],"data_recovery_v1")
+        self.assertEqual(self.store.summary()["open"],0)
+
+    def test_data_retry_cooldown_respects_window_and_never_opens(self):
+        self.admit(decision=self.data_failure())
+        quote=Mock()
+        quote.quote.return_value=1000
+        check=Mock(return_value={"decision":"WAIT","reason":"provider cooldown","retry_after":90,"fatal":False})
+        self.step(quote,NOW,check)
+        self.step(quote,NOW+30,check)
+        self.assertEqual(self.state()["recheck_at"],NOW+120)
+        self.step(quote,NOW+60,check)
+        self.step(quote,NOW+121,check)
+        state=self.state()
+        self.assertTrue(state["recheck_done"])
+        self.assertIsNone(state["recovery_state"])
+        self.assertEqual(check.call_count,1)
 
     def test_momentum_missing_reason_and_observed_span(self):
         rows=[trade(i,seconds=seconds) for i,seconds in enumerate((40,20))]
