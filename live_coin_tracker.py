@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 import socket
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+import scanner
 from uuid import uuid4
 
 MARKET_INTERVAL=15
@@ -63,6 +64,8 @@ def request_json(url,params=None,headers=None,post=False,timeout=4):
         url+="?"+urlencode(params)
     req=Request(url,data=data,headers={"Accept":"application/json","Content-Type":"application/json",
                 "User-Agent":"ReadOnlyCoinMonitor/1.0",**(headers or {})})
+    if urlsplit(req.full_url).hostname in scanner.PUBLIC_DATA_HOSTS:
+        return scanner.public_data_json(req,timeout=timeout,opener=urlopen,max_bytes=2_000_000)
     with urlopen(req,timeout=timeout) as response:
         return json.loads(response.read(2_000_000))
 
