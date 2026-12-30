@@ -1,6 +1,11 @@
 import json
 import os
 import sys
+import sqlite3
+import tempfile
+from contextlib import closing
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from profit_potential import holder_pct, security_snapshot, score_potential
@@ -30,13 +35,86 @@ MIN_PROFIT_POTENTIAL = 5.0
 MIN_POTENTIAL_COVERAGE = 90
 RUGCHECK_WORKERS = 3
 
+# Shared across discovery, enrichment subprocesses and the paper worker in
+# one container. This is request pacing only, never a cached market observation.
+PUBLIC_DATA_HOSTS = {"api.geckoterminal.com", "api.dexscreener.com"}
+COOLDOWN_DB = Path(tempfile.gettempdir()) / "solana-scanner-public-cooldown-v1.sqlite3"
+
+
+class ProviderCooldown(RuntimeError):
+    def __init__(self, host, seconds):
+        self.seconds = seconds
+        super().__init__(f"{host} rate-limit cooldown ({seconds:.0f}s remaining)")
+
+
+def transient_data_failure(exc):
+    """Only explicit transport/upstream failures; malformed data stays blocked."""
+    if isinstance(exc, ProviderCooldown):
+        return True
+    if isinstance(exc, HTTPError):
+        return exc.code in (408, 429) or 500 <= exc.code <= 599
+    if isinstance(exc, URLError):
+        # urllib wraps network errors; certificate/credential failures are not
+        # temporary candidate failures. Don't admit arbitrary parsing errors.
+        from ssl import SSLError
+        return isinstance(exc.reason, OSError) and not isinstance(exc.reason, SSLError)
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+def retry_after_seconds(headers, now):
+    value = headers.get("Retry-After") if headers else None
+    if value:
+        try:
+            return max(30, float(int(value)))
+        except OverflowError:
+            return 7*86400
+        except (ValueError, TypeError):
+            try:
+                return max(30, parsedate_to_datetime(value).timestamp() - now)
+            except (ValueError, TypeError, OverflowError, AttributeError):
+                pass
+    return 30
+
+
+def public_cooldown(host, *, until=None, now=None):
+    """Atomic max expiry, so overlapping responses cannot shorten a cooldown."""
+    now = time.time() if now is None else now
+    try:
+        with closing(sqlite3.connect(str(COOLDOWN_DB), timeout=.25)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS provider_cooldown (host TEXT PRIMARY KEY, until REAL NOT NULL)")
+            if until is not None:
+                db.execute("INSERT INTO provider_cooldown VALUES (?,?) ON CONFLICT(host) "
+                           "DO UPDATE SET until=max(provider_cooldown.until,excluded.until)", (host,until))
+            row = db.execute("SELECT until FROM provider_cooldown WHERE host=?", (host,)).fetchone()
+            return max(0, row[0]-now) if row else 0
+    except (OSError, sqlite3.Error):
+        # Fail closed for these public-data requests, not for unrelated providers.
+        raise ProviderCooldown(host,30) from None
+
+
+def public_data_json(req, *, timeout, opener=None, max_bytes=None):
+    host = urlsplit(req.full_url).hostname
+    opener = opener or urlopen
+    if host in PUBLIC_DATA_HOSTS:
+        wait = public_cooldown(host)
+        if wait > 0:
+            raise ProviderCooldown(host,wait)
+    try:
+        with opener(req, timeout=timeout) as response:
+            return json.load(response) if max_bytes is None else json.loads(response.read(max_bytes))
+    except HTTPError as exc:
+        if host in PUBLIC_DATA_HOSTS and exc.code == 429:
+            now = time.time()
+            public_cooldown(host,until=now+retry_after_seconds(exc.headers,now),now=now)
+        raise
+
+
 def get_json(url, *, timeout=18):
     req = Request(url, headers={
         "User-Agent": "SolanaEarlyScanner/1.0",
         "Accept": "application/json"
     })
-    with urlopen(req, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return public_data_json(req,timeout=timeout,opener=urlopen)
 
 def send_telegram(message, *, token=None, chat_id=None):
     token = (os.environ.get("TELEGRAM_BOT_TOKEN", "") if token is None else token).strip()
