@@ -147,3 +147,116 @@ class PassiveIntegrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DynamicExitTest(unittest.TestCase):
+    def test_soft_drop_recovery_and_confirm(self):
+        import shadow_exit_profiles as x
+        p=x.DYNAMIC_POLICIES["confirmed"]
+        state=initial("mint","test",100,0,4_950_000,p)
+        x.advance_dynamic("confirmed",state,4_560_000,10)
+        # A modest gradual loss below -10%, no immediate rapid-drop signal.
+        self.assertIsNone(x.advance_dynamic("confirmed",state,4_510_000,20))
+        self.assertEqual(state["soft_stop_at"],20)
+        x.advance_dynamic("confirmed",state,4_850_000,30)
+        self.assertNotIn("soft_stop_at",state)
+        self.assertEqual(state["status"],"open")
+        x.advance_dynamic("confirmed",state,4_500_000,40)
+        self.assertEqual(x.advance_dynamic("confirmed",state,4_450_000,50),"trigger")
+        self.assertEqual(state["trigger"],"CONFIRMED_SOFT_DROP")
+        self.assertNotIn("pnl",state)
+        x.advance_dynamic("confirmed",state,4_400_000,52)
+        self.assertEqual(state["pnl"],-650_000)
+
+    def test_rapid_and_hard_protection_and_profit_trail(self):
+        import shadow_exit_profiles as x
+        p=x.DYNAMIC_POLICIES["adaptive"]
+        state=initial("mint","test",100,0,4_950_000,p)
+        self.assertEqual(x.advance_dynamic("adaptive",state,4_000_000,10),"trigger")
+        self.assertEqual(state["trigger"],"RAPID_DROP")
+        state=initial("mint","test",100,0,4_950_000,p)
+        x.advance_dynamic("adaptive",state,3_950_000,30)
+        self.assertEqual(state["trigger"],"STOP_LOSS")
+        state=initial("mint","test",100,0,4_950_000,p)
+        x.advance_dynamic("adaptive",state,5_900_000,10)
+        self.assertEqual(state["status"],"open")
+        x.advance_dynamic("adaptive",state,6_450_000,20)
+        self.assertEqual(x.advance_dynamic("adaptive",state,5_900_000,30),"trigger")
+        self.assertEqual(state["trigger"],"TRAILING_EXIT")
+        self.assertEqual(p.hold_seconds,300)
+
+    def test_missing_does_not_confirm_and_late_exit_unknown(self):
+        import shadow_exit_profiles as x
+        p=x.DYNAMIC_POLICIES["confirmed"]
+        s=initial("mint","test",100,0,4_950_000,p)
+        x.advance_dynamic("confirmed",s,4_500_000,10)
+        x.advance_dynamic("confirmed",s,None,20)
+        x.advance_dynamic("confirmed",s,4_480_000,30)
+        self.assertEqual(s["status"],"open")
+        x.advance_dynamic("confirmed",s,4_400_000,40)
+        x.advance_dynamic("confirmed",s,5_800_000,71)
+        self.assertEqual(s["status"],"exit_unavailable")
+        self.assertNotIn("pnl",s)
+
+    def test_matched_shared_and_continuation_restart_budget(self):
+        import sqlite3
+        import json
+        from unittest.mock import Mock
+        import paper_tracker as p
+        import auto_paper as a
+        import shadow_exit_profiles as x
+        import daily_report
+        from test_auto_paper import baseline, NOW, MINT, MINT2
+        store=p.Store(sqlite3.connect(":memory:"))
+        self.addCleanup(store.close)
+        store.dynamic=x.DynamicResearch(store)
+        store.shadow=a.Shadow(store)
+        b=baseline()
+        store.ingest(b)
+        store.save(b,admit_shadow=True)
+        q=Mock()
+        q.quote.side_effect=[5_900_000,5_850_000,7_100_000,7_020_000]
+        for t in (10,11,20,21):
+            self.assertTrue(store.shadow.process_one(q,NOW+t,quote_error=p.QuoteUnavailable,clock=lambda:NOW+t))
+        self.assertEqual(q.quote.call_count,4)
+        got=store.dynamic.summary(0,86400)
+        self.assertEqual(got["matched"],1)
+        self.assertEqual(got["extra"],0)
+        self.assertEqual(got["shared"],4)
+        self.assertEqual(got["stats"]["control"][0],800_000)
+        self.assertEqual(got["stats"]["adaptive"][0],1_970_000)
+        self.assertIn("Dynamic exit V2: 1 matched",daily_report.build(store,0))
+        # Research tracks even when the separate auto engine skips.
+        b=baseline(MINT2,at=NOW+120)
+        store.ingest(b)
+        store.save(b,admit_shadow=True)
+        store.dynamic=x.DynamicResearch(store)
+        q.quote.side_effect=[5_300_000]
+        self.assertTrue(store.dynamic.process_one(q,NOW+130,quote_error=p.QuoteUnavailable,clock=lambda:NOW+130))
+        self.assertEqual(store.dynamic.summary(0,86400)["extra"],1)
+        self.assertEqual(store.execute("SELECT attempts FROM dynamic_exit_v2_budget").fetchone()[0],1)
+        store.execute("UPDATE dynamic_exit_v2_budget SET attempts=?",(x.DYNAMIC_MAX_EXTRA_PER_DAY,))
+        store.connection.commit()
+        self.assertFalse(store.dynamic.process_one(q,NOW+140,quote_error=p.QuoteUnavailable,clock=lambda:NOW+140))
+        self.assertEqual(store.dynamic.summary(0,86400)["incomplete"],1)
+        self.assertEqual(q.quote.call_count,5)
+
+    def test_extra_quote_429_pauses_and_entry_capacity(self):
+        import sqlite3
+        from unittest.mock import Mock
+        import paper_tracker as p
+        import shadow_exit_profiles as x
+        from test_auto_paper import baseline, NOW, MINT2
+        store=p.Store(sqlite3.connect(":memory:"))
+        self.addCleanup(store.close)
+        store.dynamic=x.DynamicResearch(store)
+        store.dynamic.admit(baseline())
+        store.dynamic.admit(baseline(MINT2,at=NOW+1))
+        q=Mock()
+        q.quote.side_effect=p.QuoteUnavailable("HTTP 429")
+        store.dynamic.process_one(q,NOW+10,quote_error=p.QuoteUnavailable,clock=lambda:NOW+10)
+        self.assertEqual(store.execute("SELECT paused FROM dynamic_exit_v2_budget").fetchone()[0],1)
+        store.dynamic.process_one(q,NOW+20,quote_error=p.QuoteUnavailable,clock=lambda:NOW+20)
+        self.assertEqual(q.quote.call_count,1)
+        got=store.dynamic.summary(0,86400)
+        self.assertEqual((got["matched"],got["incomplete"],got["skipped"]),(0,1,1))
