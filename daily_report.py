@@ -30,6 +30,137 @@ def base_rows(store, start, end):
         (start, end)).fetchall()]
 
 
+
+# Fixed illustrative stress assumptions, not estimated actual execution costs.
+STRESS_EXTRA = 100_000  # Additional $0.10 on each quoted $5 exit.
+READINESS_MATCHED_TARGET = 100
+
+
+def entry_rows(store, start, end):
+    stamp = ("CAST(payload::jsonb ->> 'entry_at' AS DOUBLE PRECISION)" if store.postgres
+             else "json_extract(payload, '$.entry_at')")
+    return [json.loads(row[0]) for row in store.execute(
+        "SELECT payload FROM paper_v1_positions WHERE " + stamp + " >= ? AND " + stamp + " < ?",
+        (start, end)).fetchall()]
+
+
+def quoted(state):
+    return state.get("status") == "closed" and type(state.get("pnl")) is int
+
+
+def evidence_metrics(records, unknown=0):
+    """Metrics from unique completed matched entries, sorted by entry time.
+
+    Drawdown is cumulative modeled P/L by entry order, not live portfolio
+    drawdown. Unknown final quote scenarios are separately stressed.
+    """
+    values = [pnl for _, _, pnl in sorted(records)]
+    wins = sum(p > 0 for p in values)
+    gross_win = sum(p for p in values if p > 0)
+    gross_loss = -sum(p for p in values if p < 0)
+    equity = peak = drawdown = 0
+    for pnl in values:
+        equity += pnl
+        peak = max(peak, equity)
+        drawdown = max(drawdown, peak-equity)
+    daily = Counter()
+    for when, _, pnl in records:
+        daily[int(when)//DAY] += pnl
+    return dict(n=len(values), wins=wins, net=sum(values), worst=min(values) if values else None,
+                pf=gross_win/gross_loss if gross_loss else None,
+                drawdown=drawdown, days=len(daily), positive_days=sum(v>0 for v in daily.values()),
+                stress=sum(values)-STRESS_EXTRA*len(values)-strat.WORST_CASE*unknown,
+                unknown=unknown)
+
+
+def evidence_line(label, records, unknown=0):
+    m = evidence_metrics(records, unknown)
+    if not m["n"]:
+        return f"{label}: 0 matched; stress unknown scenarios {money(m['stress'])}" if unknown else f"{label}: 0 matched; P/L N/A"
+    pf = f"{m['pf']:.2f}" if m["pf"] is not None else "N/A (no losses)"
+    return (f"{label}: n={m['n']}, wins {m['wins']}/{m['n']}, net {money(m['net'])}, PF {pf}, "
+            f"worst {money(m['worst'])}, entry-order DD {money(-m['drawdown'])}, "
+            f"positive days {m['positive_days']}/{m['days']}, stress {money(m['stress'])}")
+
+
+def weekly_scorecard(store, end):
+    start = end - 7*DAY
+    baseline = {r["mint"]: r for r in entry_rows(store,start,end)
+                if r.get("strategy") == "guard_v1"}
+    lines = ["7-DAY PAPER EVIDENCE (entry time, rolling; no extra market requests)"]
+    strict_records = [(r["entry_at"],mint,r["pnl"]) for mint,r in baseline.items() if quoted(r)]
+    strict_unknown = sum(r.get("status") == "exit_unavailable" for r in baseline.values())
+    lines.append(evidence_line("Strict 5m historical", strict_records, strict_unknown))
+    lines.append(f"Strict unknown {strict_unknown}; pending {sum(r.get('status')=='open' for r in baseline.values())}.")
+    if store.shadow is not None:
+        # Same entry and amount; never add alternative policies together.
+        pairs = {"strict_pair": [], "auto_pair": []}
+        unknown = pending = skipped = 0
+        rows = store.execute("SELECT status,payload FROM auto_shadow_v1 WHERE entry_at>=? AND entry_at<?",(start,end)).fetchall()
+        for status, raw in rows:
+            group = json.loads(raw)
+            base = baseline.get(group["mint"])
+            if status == "skipped":
+                skipped += 1
+                continue
+            if (group.get("strategy") != "auto_shadow_v1" or
+                group.get("target_net_return") != strat.TARGET_NET_RETURN or
+                not base or group.get("entry_at") != base.get("entry_at") or
+                group.get("token_amount") != base.get("token_amount")):
+                continue
+            if quoted(group) and quoted(base):
+                for name, s in (("strict_pair",base),("auto_pair",group)):
+                    pairs[name].append((group["entry_at"],group["mint"],s["pnl"]))
+            elif group.get("status") in exit_research.ACTIVE or base.get("status") == "open":
+                pending += 1
+            else:
+                unknown += 1
+        lines.append(f"Original auto vs strict matched: {len(pairs['auto_pair'])}; incomplete {unknown}; pending {pending}; skipped {skipped}.")
+        lines.append(evidence_line("Matched 5m",pairs["strict_pair"],unknown))
+        lines.append(evidence_line("Matched +15% auto",pairs["auto_pair"],unknown))
+    if getattr(store,"dynamic",None) is not None:
+        names = ("strict", *exit_research.DYNAMIC_POLICIES)
+        stats = {name:[] for name in names}
+        incomplete = pending = skipped = 0
+        for row in store.execute("SELECT payload FROM dynamic_exit_v2 WHERE entry_at>=? AND entry_at<?",(start,end)).fetchall():
+            group = json.loads(row[0])
+            if group["status"] == "skipped":
+                skipped += 1
+                continue
+            base = baseline.get(group["mint"])
+            if (not base or group["entry_at"] != base.get("entry_at") or
+                    group["token_amount"] != base.get("token_amount")):
+                incomplete += 1
+                continue
+            states = {"strict":base, **group["states"]}
+            if set(states) == set(names) and all(quoted(s) for s in states.values()):
+                for name,s in states.items():
+                    stats[name].append((group["entry_at"],group["mint"],s["pnl"]))
+            elif group["status"] == "tracking" or base.get("status") == "open":
+                pending += 1
+            else:
+                incomplete += 1
+        n = len(stats["strict"])
+        lines.append(f"V2 + strict 7-day same-entry evidence: {n} matched; incomplete {incomplete}; pending {pending}; skipped {skipped}.")
+        for name in names:
+            lines.append(evidence_line("V2 "+name,stats[name],incomplete))
+        # The lifetime sample benchmark must not reset every seven days; the
+        # separate rolling window measures recent performance, not total evidence.
+        lifetime = 0
+        for raw, base_raw in store.execute("""SELECT g.payload,b.payload FROM dynamic_exit_v2 g
+                LEFT JOIN paper_v1_positions b ON b.mint=g.mint WHERE g.entry_at<?""",(end,)).fetchall():
+            g = json.loads(raw)
+            b = json.loads(base_raw) if base_raw else {}
+            if (g["status"] == "finished" and b.get("strategy") == "guard_v1"
+                    and g["entry_at"] == b.get("entry_at") and g["token_amount"] == b.get("token_amount")
+                    and set(g["states"]) == set(exit_research.DYNAMIC_POLICIES)
+                    and quoted(b) and all(quoted(s) for s in g["states"].values())):
+                lifetime += 1
+        lines.append(f"V2 lifetime matched sample: {lifetime}/{READINESS_MATCHED_TARGET}.")
+        lines.append("SAMPLE NOT READY" if lifetime < READINESS_MATCHED_TARGET else "Sample target met; independent operational/risk review still required.")
+    lines.append("Stress: extra $0.10/quoted exit, -$5.05 per incomplete final match per alternative (scenario only). Earlier guard configurations may differ; V2 separate. Not fills or live approval.")
+    return "\n".join(lines)
+
 def build(store, start, *, rolling=False):
     end = start + DAY
     date = datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d")
@@ -135,6 +266,8 @@ def build(store, start, *, rolling=False):
             ref = [p for p in ref if p is not None]
             lines.append(f"{'Data retry recovery' if kind=='data_retry' else 'Recovery'} V{version} (admission-day): {len(finished)} finished | {len(entries)} entries | {len(quoted)} quoted | {len(entries)-len(quoted)} unknown | {sum(g['status']=='tracking' for g in cohort)} pending | {sum(g['status']=='skipped' for g in cohort)} skipped")
             lines.append(f"Known net: {money(sum(r['pnl'] for r in quoted))} | Strict $0 | Rejected 5m reference {len(ref)}/{len(finished)}: {money(sum(ref))}")
+    if getattr(store, "dynamic", None) is not None:
+        lines.append(weekly_scorecard(store,end))
     lines.append("Known quote totals only; missing outcomes are not zero. Alternatives are not additive. Not actual fills or a profitability guarantee.")
     return "\n".join(lines)
 
