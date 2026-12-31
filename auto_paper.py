@@ -207,6 +207,8 @@ class Shadow:
         if state.get("comparisons") and all(v["status"] not in ACTIVE for v in variants(state)):
             self.comparison_summary(state)
         self.store.connection.commit()
+        if attempted:
+            self.store.dynamic_action("share", state["mint"], state["token_amount"], amount, measured)
         return True
 
     def notify_primary(self, state, action, amount, measured):
