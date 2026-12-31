@@ -13,6 +13,7 @@ import auto_paper
 import recovery_paper
 import daily_report
 import shadow_entry_profiles
+import shadow_exit_profiles
 
 USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 QUOTE_URL = "https://api.jup.ag/swap/v2/order"
@@ -122,6 +123,7 @@ class Store:
         self.connection, self.postgres = connection, postgres
         self.shadow = None
         self.recovery = None
+        self.dynamic = None
         self.execute("""CREATE TABLE IF NOT EXISTS paper_v1_positions (
             mint TEXT PRIMARY KEY, status TEXT NOT NULL, due DOUBLE PRECISION NOT NULL,
             score DOUBLE PRECISION NOT NULL, pnl BIGINT, payload TEXT NOT NULL)""")
@@ -162,6 +164,8 @@ class Store:
         if admit_shadow and self.shadow is not None:
             self.shadow.admit(data)
         self.connection.commit()
+        if admit_shadow and self.dynamic is not None:
+            self.dynamic_action("admit", data)
         if admit_recovery_at is not None and self.recovery is not None:
             try:
                 self.recovery.admit(data,data["entry_decision"],admit_recovery_at)
@@ -169,6 +173,29 @@ class Store:
             except Exception as exc:
                 self.connection.rollback()
                 print(f"Recovery admission unavailable: {type(exc).__name__}",flush=True)
+
+    def dynamic_action(self, method, *args, **kwargs):
+        if self.dynamic is not None:
+            try:
+                return getattr(self.dynamic, method)(*args, **kwargs)
+            except Exception as exc:
+                self.connection.rollback()
+                print(f"Dynamic exit research unavailable: {type(exc).__name__}", flush=True)
+
+    def research_idle(self, now):
+        # Allow up to the existing quote client's timeout plus rate spacing
+        # before the next scheduled primary action. Newly arriving spool
+        # records cannot be predicted, so research remains strictly bounded.
+        cutoff = now + 7
+        checks = [("paper_v1_positions", "status IN ('entry','open')")]
+        if self.shadow is not None:
+            checks.append(("auto_shadow_v1", "status IN ('open','exit_pending')"))
+        if self.recovery is not None:
+            checks.append(("recovery_paper_v1", "status='tracking'"))
+        idle = not any(self.execute(f"SELECT 1 FROM {table} WHERE {status} AND due<=? LIMIT 1",
+                                    (cutoff,)).fetchone() for table,status in checks)
+        self.connection.commit()
+        return idle
 
     def summary(self, strategy=None):
         query = """SELECT status, COUNT(*), SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END)
@@ -372,6 +399,7 @@ def process_position(store, quote, data, now, *, clock=time.time, guard=entry_gu
                    f"Estimated exit now: {pnl_line(pnl)}\n"
                    "Quote estimate only; next baseline exit at 5 min." + contract(data))
         store.save(data, msg)
+    store.dynamic_action("share", data["mint"], data["token_amount"], out, measured)
 
 
 def ingest_spool(store, cwd):
@@ -419,6 +447,12 @@ def worker_loop(env, cwd, stop):
                 if auto_paper.enabled(env):
                     store.shadow = auto_paper.Shadow(store)
                     print("Auto paper shadow V1 enabled (no real trades).", flush=True)
+                    try:
+                        store.dynamic = shadow_exit_profiles.DynamicResearch(store)
+                        print("Dynamic exit research V2 enabled (paper only; bounded quote budget).", flush=True)
+                    except Exception as exc:
+                        store.connection.rollback()
+                        print(f"Dynamic exit research initialization unavailable: {type(exc).__name__}", flush=True)
                 if recovery_paper.enabled(env):
                     try:
                         store.recovery=recovery_paper.Recovery(store,fast=recovery_paper.fast_enabled(env))
@@ -454,6 +488,15 @@ def worker_loop(env, cwd, stop):
                 except Exception as exc:
                     store.connection.rollback()
                     print(f"Recovery experiment action unavailable: {type(exc).__name__}",flush=True)
+            if not stop.is_set() and store.dynamic is not None:
+                try:
+                    idle_now = time.time()
+                    if store.research_idle(idle_now):
+                        store.dynamic_action("process_one", quote, idle_now,
+                                             quote_error=QuoteUnavailable, clock=time.time)
+                except Exception as exc:
+                    store.connection.rollback()
+                    print(f"Dynamic research scheduling unavailable: {type(exc).__name__}", flush=True)
             # A daily report requires no external quotes; enqueue only once per day.
             if getattr(store,"report_initialized",False) and not stop.is_set():
                 today=int(time.time())//86400

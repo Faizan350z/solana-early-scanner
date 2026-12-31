@@ -109,6 +109,16 @@ def build(store, start, *, rolling=False):
                 lines.append(f"{name}: quoted/?/pending {stat['quoted']}/{stat['unknown']}/{stat['pending']}"
                              + (f"; net {money(stat['matched_net'])}, wins {stat['matched_wins']}/{research_matched}, worst {money(stat['matched_worst'])}" if research_matched else ""))
             lines.append("Shared quote cadence, not guaranteed 5s; stream-ended outcomes unknown.")
+    if getattr(store, "dynamic", None) is not None:
+        dyn = store.dynamic.summary(start,end)
+        lines.append(f"Dynamic exit V2: {dyn['matched']} matched | {dyn['incomplete']} incomplete | "
+                     f"{dyn['pending']} pending | {dyn['skipped']} skipped; shared/extra quotes "
+                     f"{dyn['shared']}/{dyn['extra']}.")
+        if dyn["matched"]:
+            lines.append("Matched net / wins / worst: " + " | ".join(
+                f"{name} {money(net)}, {wins}/{dyn['matched']}, {money(worst)}"
+                for name,(net,wins,worst) in dyn["stats"].items()))
+        lines.append("Quote-only: same control rules, sampled cadence may differ; no live risk verification.")
     if store.recovery is not None:
         groups = [json.loads(r[0]) for r in store.execute(
             "SELECT payload FROM recovery_paper_v1 WHERE admitted_at>=? AND admitted_at<?",
@@ -141,6 +151,18 @@ def enqueue(store, now):
         store.connection.commit()
         return False
     message = build(store,start)
-    store.execute("INSERT INTO paper_v1_outbox(id,message) VALUES(?,?) ON CONFLICT(id) DO NOTHING",(key,message))
+    chunks = []
+    chunk = ""
+    for line in message.splitlines():
+        if chunk and len(chunk) + len(line) + 1 > 3800:
+            chunks.append(chunk)
+            chunk = ""
+        chunk += ("\n" if chunk else "") + line
+    if chunk:
+        chunks.append(chunk)
+    for i, part in enumerate(chunks):
+        part_key = key if i == 0 else f"{key}:{i:02d}"
+        store.execute("INSERT INTO paper_v1_outbox(id,message) VALUES(?,?) ON CONFLICT(id) DO NOTHING",
+                      (part_key,part))
     store.connection.commit()
     return True
