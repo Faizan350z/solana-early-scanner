@@ -127,3 +127,69 @@ class V2Tests(unittest.TestCase):
                 scanner.main()
                 self.assertEqual(send.call_count,2)
                 self.assertEqual(security.call_count,2)
+
+
+class WeeklyEvidenceTests(unittest.TestCase):
+    def test_drawdown_pf_stress_and_unknown(self):
+        m=d.evidence_metrics([(1000,"C",500_000),(20,"A",1_000_000),(30,"B",-2_000_000)],1)
+        self.assertEqual((m["n"],m["wins"],m["net"],m["worst"],m["drawdown"]),
+                         (3,2,-500_000,-2_000_000,2_000_000))
+        self.assertEqual(m["pf"],.75)
+        self.assertEqual(m["stress"],-5_850_000)
+        self.assertEqual(m["positive_days"],0)
+        self.assertIsNone(d.evidence_metrics([(1000,"C",500_000)])["pf"])
+
+    def test_same_entry_only_and_no_double_counting(self):
+        import shadow_exit_profiles as x
+        from test_auto_paper import baseline
+        store=p.Store(sqlite3.connect(":memory:"))
+        self.addCleanup(store.close)
+        store.shadow=auto_paper.Shadow(store)
+        store.dynamic=x.DynamicResearch(store)
+        base=baseline(at=1000)
+        store.ingest(base)
+        store.save(base,admit_shadow=True)
+        raw=store.execute("SELECT payload FROM dynamic_exit_v2").fetchone()[0]
+        group=json.loads(raw)
+        for state in group["states"].values():
+            state.update(status="closed",pnl=250_000,finished_at=1010)
+        store.dynamic.save(group)
+        auto=json.loads(store.execute("SELECT payload FROM auto_shadow_v1").fetchone()[0])
+        auto.update(status="closed",pnl=-200_000,finished_at=1010)
+        store.shadow.persist(auto)
+        base.update(status="closed",pnl=500_000,due=0)
+        store.save(base)
+        report=d.weekly_scorecard(store,d.DAY)
+        self.assertIn("V2 lifetime matched sample: 1/100",report)
+        self.assertIn("V2 adaptive: n=1, wins 1/1, net +0.250 USDC",report)
+        self.assertIn("Matched +15% auto: n=1, wins 0/1, net -0.200 USDC",report)
+        self.assertIn("SAMPLE NOT READY",report)
+        base["token_amount"]+=1
+        store.save(base)
+        report=d.weekly_scorecard(store,d.DAY)
+        self.assertIn("0 matched; incomplete 1",report)
+        self.assertNotIn("V2 adaptive: n=1",report)
+
+    def test_pending_not_stressed_as_final_missing(self):
+        import shadow_exit_profiles as x
+        from test_auto_paper import baseline
+        store=p.Store(sqlite3.connect(":memory:"))
+        self.addCleanup(store.close)
+        store.dynamic=x.DynamicResearch(store)
+        base=baseline(at=1000)
+        store.ingest(base)
+        store.save(base,admit_shadow=True)
+        report=d.weekly_scorecard(store,d.DAY)
+        self.assertIn("0 matched; incomplete 0; pending 1",report)
+        self.assertIn("V2 adaptive: 0 matched; P/L N/A",report)
+        # A quote that never arrived is not a zero-dollar result.
+        base.update(status="exit_unavailable",due=0)
+        store.save(base)
+        raw=store.execute("SELECT payload FROM dynamic_exit_v2").fetchone()[0]
+        group=json.loads(raw)
+        for s in group["states"].values():
+            s.update(status="exit_unavailable",due=0)
+        store.dynamic.save(group)
+        report=d.weekly_scorecard(store,d.DAY)
+        self.assertIn("0 matched; incomplete 1; pending 0",report)
+        self.assertIn("V2 adaptive: 0 matched; stress unknown scenarios -5.050 USDC",report)
